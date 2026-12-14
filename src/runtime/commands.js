@@ -168,6 +168,8 @@ export function handleCommand({
   // T1（v0.7.19）：工具输出裁剪累计（计数为 0 或未接线时省行）。
   prune,
   bg,
+  // H1（v0.7.22）：配平索引健康度（未接线时省行，保持旧 golden）。
+  surfaceHealth,
   // V710-L1（v0.7.11）：取消在跑 task_run；null = 全部。
 } = {}) {
   if (typeof text !== 'string') return { handled: false, reply: '' };
@@ -228,6 +230,7 @@ export function handleCommand({
       // R22-H1：回执通道可用性与最近投递（只由接线层传入）。
       receipt,
       bg,
+      surfaceHealth,
       now: toMillis(now),
     }),
   };
@@ -741,6 +744,9 @@ function formatStatus(store, scope, metrics, timeZone, budget, options = {}) {
   if (options.timing !== null && options.timing !== undefined && typeof options.timing === 'object') {
     lines.push(...formatTimingLines(options.timing));
   }
+  // H1（v0.7.22）：连续 unbalanced-boundary / 最近一次强制重建 / 当前 missing。
+  const surfaceHealthLine = formatSurfaceHealthLine(options.surfaceHealth, timeZone);
+  if (surfaceHealthLine !== null) lines.push(surfaceHealthLine);
   // C120-M3/L1：巩固记录按状态分档——empty（区间里没有用户/助手正文）不算失败，
   // 与 failed 分开显示；有未恢复的压缩失败时给出连续次数与最后一条错误原文（不截断）。
   lines.push(...formatConsolidationHealthLines(store, scope));
@@ -804,6 +810,32 @@ function formatStatus(store, scope, metrics, timeZone, budget, options = {}) {
   if (appraiserLine !== null) lines.push(appraiserLine);
   lines.push(`水位 ${scope}：${watermark}`, `最近 job：${jobText}`, failureText);
   return lines.join('\n');
+}
+
+/**
+ * H1（v0.7.22）：`/状态` 的配平索引健康行。
+ * @param {{unbalancedBoundaryStreak?: number, lastForceRebuildAt?: number|null,
+ *          missing?: number, incomplete?: number}|null|undefined} health
+ * @param {string} timeZone
+ * @returns {string|null} 未接线（undefined/null）时省行
+ */
+function formatSurfaceHealthLine(health, timeZone) {
+  if (health === null || health === undefined || typeof health !== 'object') return null;
+  const streak = Number.isFinite(Number(health.unbalancedBoundaryStreak))
+    ? Math.max(0, Math.trunc(Number(health.unbalancedBoundaryStreak)))
+    : 0;
+  const missing = Number.isFinite(Number(health.missing))
+    ? Math.max(0, Math.trunc(Number(health.missing)))
+    : 0;
+  const incomplete = Number.isFinite(Number(health.incomplete))
+    ? Math.max(0, Math.trunc(Number(health.incomplete)))
+    : 0;
+  const last = Number(health.lastForceRebuildAt);
+  const when = Number.isFinite(last) && last > 0
+    ? formatDateTime(Math.floor(last / 1000), timeZone)
+    : '未执行';
+  const extra = incomplete > 0 ? `（incomplete ${incomplete}）` : '';
+  return `配平索引：连续 unbalanced-boundary ${streak} 次；最近 forceRebuild ${when}；missing ${missing}${extra}`;
 }
 
 /**

@@ -21,9 +21,9 @@ import {
   redactSensitiveValues,
 } from './govern.js';
 import {
-  DEFAULT_DEDUPE_ASK, DEFAULT_DEDUPE_SKIP, buildDedupeJudgePrompt,
+  DEFAULT_DEDUPE_ASK, DEFAULT_DEDUPE_SKIP, appendDedupeAudit, buildDedupeJudgePrompt,
   buildKeyPhraseIndex, classifyDraftFact, collectActiveFactsByKind,
-  parseDedupeVerdicts, upgradeVerdictWithKeyPhrases,
+  parseDedupeDecisions, upgradeVerdictWithKeyPhrases,
 } from './dedupe.js';
 import { decayOf } from './reinforce.js';
 import { textBigrams, jaccard } from './similarity.js';
@@ -31,6 +31,7 @@ import { FACT_KINDS as STORE_FACT_KINDS } from './store.js';
 import { renderBoard, stageBoard } from './state-board.js';
 import { backfillNextFireAt } from '../reminder/next-fire.js';
 import { INJECTED_SOURCE_KINDS } from '../session/surface.js';
+import { isGarbageEpisode } from './quality.js';
 
 /** 硬阈值：活跃 turn 中到 40k token 也必须巩固（安全阀）。 */
 export const DEFAULT_HARD_TOKENS = 40_000;
@@ -959,6 +960,8 @@ export function buildConsolidationPrompt(input = {}) {
     '对话里形如 [相关记忆] … [/相关记忆] 的段落是历史检索快照，只能作为已知内容的佐证，不得据此新建事实或改写现有结论。',
     '不得复述密码、口令、token、卡号等凭据值；必须提及时写成「用户提到一个密码」这类描述。',
     '这一段如果只是工具调用、命令与它们的输出，没有值得记住的对话内容，"episode" 写 null，不要编造情景。',
+    'time context、系统时间、运行环境自动注入不是用户发言；不要为它们或纯工具调用生成 episode（标题不要写成 time context）。',
+    '助手拒绝生成某内容的经过只是一次性过程状态，不要写成长期事实；排障只记最终结论与反面教训（哪条路走不通、为什么），不记中间尝试。',
     '生活类信息也要抽：作息（几点睡/起）、饮食（口味/忌口/常吃）、兴趣（最近在看/在玩/在读）、情绪事件（为什么高兴或低落）、人际关系（家人朋友同事的近况），分别用 lifestyle / mood / relation / preference 等 kind。',
     '同一对象（例如「咖啡」）已有事实时，subject_text 保持一致（用同一个词），只输出这次新增或变化的部分，不要换词重写同一条。',
     '不要记录一次性的过程状态：HTTP 状态码、训练进度与步数（如 45/100）、临时文件路径、命令的输出或退出码、「已完成某一步」。这些不是长期事实。',
@@ -1054,14 +1057,27 @@ async function planFactWrites(input) {
       continue;
     }
     if (verdict.verdict === 'ask') {
+      const matches = Array.isArray(verdict.matches) && verdict.matches.length > 0
+        ? verdict.matches
+        : (verdict.match ? [verdict.match] : []);
       plans.push({
         fact,
         mode: 'ask',
-        targetId: verdict.match.id,
-        targetStatement: verdict.match.statement,
+        targetId: matches[0]?.id ?? null,
+        targetStatement: matches[0]?.statement ?? '',
+        matches,
+        keyPhrase: verdict.keyPhrase ?? null,
         score: verdict.score,
       });
       askIndexes.push(plans.length - 1);
+      // M3（v0.7.22）：升级为 ask 与最终裁决结果各写一条审计（沿用 action='USED'）。
+      appendDedupeAudit(store, {
+        scope,
+        phase: 'upgrade',
+        keyPhrase: verdict.keyPhrase ?? null,
+        matches,
+        at: options.at,
+      });
       continue;
     }
     plans.push({ fact, mode: 'insert', targetId: null, score: verdict.score });
@@ -1076,9 +1092,9 @@ async function planFactWrites(input) {
       try {
         const prompt = buildDedupeJudgePrompt(askIndexes.map((planIndex) => ({
           fact: plans[planIndex].fact.statement,
-          existing: plans[planIndex].targetStatement ?? '',
+          matches: plans[planIndex].matches,
         })));
-        verdicts = parseDedupeVerdicts(await options.judge(prompt), askIndexes.length);
+        verdicts = parseDedupeDecisions(await options.judge(prompt), askIndexes.length);
       } catch {
         verdicts = null;
       }
@@ -1086,18 +1102,57 @@ async function planFactWrites(input) {
     if (verdicts === null) {
       // 判定不可用：全部按 new 保守写入，只计数（不影响整次巩固）。
       judged.failed = askIndexes.length;
-      for (const planIndex of askIndexes) plans[planIndex].mode = 'insert';
+      for (const planIndex of askIndexes) {
+        const plan = plans[planIndex];
+        plan.mode = 'insert';
+        plan.targetId = null;
+        plan.targetStatement = null;
+        appendDedupeAudit(store, {
+          scope,
+          phase: 'verdict',
+          keyPhrase: plan.keyPhrase ?? null,
+          matches: plan.matches,
+          at: options.at,
+          verdict: typeof options.judge === 'function' ? 'failed' : 'unavailable',
+          candidate: null,
+          targetId: null,
+        });
+      }
     } else {
       askIndexes.forEach((planIndex, offset) => {
-        const verdict = verdicts[offset];
-        if (verdict === 'same') {
-          plans[planIndex].mode = 'reinforce';
+        const plan = plans[planIndex];
+        const decision = verdicts[offset] ?? { verdict: 'new', candidate: null };
+        let verdict = decision.verdict;
+        let target = null;
+        if (verdict === 'same' || verdict === 'update') {
+          const candidateNumber = Number.isInteger(decision.candidate) ? decision.candidate : 1;
+          target = (plan.matches ?? [])[candidateNumber - 1] ?? null;
+          if (target === null) verdict = 'new';
+        }
+        appendDedupeAudit(store, {
+          scope,
+          phase: 'verdict',
+          keyPhrase: plan.keyPhrase ?? null,
+          matches: plan.matches,
+          at: options.at,
+          verdict,
+          candidate: decision.candidate,
+          targetId: target?.id ?? null,
+        });
+        if (verdict === 'same' && target !== null) {
+          plan.mode = 'reinforce';
+          plan.targetId = target.id;
+          plan.targetStatement = target.statement;
           judged.same += 1;
-        } else if (verdict === 'update') {
-          plans[planIndex].mode = 'supersede';
+        } else if (verdict === 'update' && target !== null) {
+          plan.mode = 'supersede';
+          plan.targetId = target.id;
+          plan.targetStatement = target.statement;
           judged.update += 1;
         } else {
-          plans[planIndex].mode = 'insert';
+          plan.mode = 'insert';
+          plan.targetId = null;
+          plan.targetStatement = null;
           judged.repl += 1;
         }
       });
@@ -1314,7 +1369,8 @@ export async function consolidate(input = {}) {
   const { episode, facts: draftedFacts, reminders: draftedReminders } = parsed;
   // V9-M1：episode 四字段（及 topics/entities）落库前逐个脱敏，凭据值不落库；
   // store.insertEpisode 还会再做一次防御性脱敏（任何调用方都不落明文）。
-  const safeEpisode = episode === null ? null : redactEpisode(episode);
+  // M2（v0.7.22）：即便模型仍输出垃圾情景，也在写库前挡住（历史存量由召回读侧过滤）。
+  const safeEpisode = episode === null || isGarbageEpisode(episode) ? null : redactEpisode(episode);
   const matchedFacts = draftedFacts.filter(
     (fact) => !matchesExcludedStatement(fact.statement, excludedStatements),
   );
@@ -1339,6 +1395,7 @@ export async function consolidate(input = {}) {
       dedupeAsk: input.dedupeAsk,
       maxProjectFacts: input.maxProjectFacts,
       judge: input.judge,
+      at,
     },
   });
   const reminderPlan = planReminderWrites({
@@ -1456,6 +1513,21 @@ export async function consolidate(input = {}) {
         valid_from: fact.valid_from,
         valid_to: fact.valid_to,
         fidelity: fact.fidelity,
+      });
+      // M4（v0.7.22）：每条真正 insertFact 的 fact 都有一条 ADD 审计，附来源巩固 id。
+      store.appendEvent({
+        at,
+        action: 'ADD',
+        table_name: 'facts',
+        row_id: inserted.id,
+        actor: 'consolidator',
+        reason: trigger,
+        detail_json: {
+          kind: 'fact',
+          scope,
+          consolidation_id: consolidation.id,
+          source_episode_id: episodeRow?.id ?? null,
+        },
       });
       // 需要被新行取代的旧事实有两类来源：
       // - A8③（v0.4.13）：模型按 prompt 里的 id 指定 supersedes（只接受本段候选）；

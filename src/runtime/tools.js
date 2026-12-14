@@ -32,11 +32,12 @@ import { FACT_KINDS as STORE_FACT_KINDS } from '../memory/store.js';
 // M1（v0.7.17）：memory_write 的近似查重、judge 裁决与跨 kind 关键串升级，
 // 与 consolidate.js 共用同一套纯函数（dedupe.js），避免两处口径漂移。
 import {
+  appendDedupeAudit,
   buildDedupeJudgePrompt,
   buildKeyPhraseIndex,
   classifyDraftFact,
   collectActiveFactsByKind,
-  parseDedupeVerdicts,
+  parseDedupeDecisions,
   upgradeVerdictWithKeyPhrases,
 } from '../memory/dedupe.js';
 // SA-B1/SA-B2（v0.7.7 阶段 4）：子代理命名与模型 allowlist 与 runner 共用一份口径。
@@ -331,13 +332,13 @@ export function createTools({
     }
   };
 
-  const judgeVerdict = async (factText, existingText) => {
+  const judgeVerdict = async (factText, matches) => {
     if (judgeFn === null) return null;
     try {
-      const payload = await judgeFn(buildDedupeJudgePrompt([{ fact: factText, existing: existingText }]));
+      const payload = await judgeFn(buildDedupeJudgePrompt([{ fact: factText, matches }]));
       const parsed = typeof payload === 'string' ? JSON.parse(payload) : payload;
-      const verdicts = parseDedupeVerdicts(parsed, 1);
-      return verdicts === null ? null : verdicts[0];
+      const decisions = parseDedupeDecisions(parsed, 1);
+      return decisions === null ? null : decisions[0];
     } catch {
       return null;
     }
@@ -483,6 +484,9 @@ export function createTools({
         const byKind = collectActiveFactsByKind(store, scope);
         const classified = classifyDraftFact({ kind, statement }, byKind, dedupeOptions);
         const verdict = upgradeVerdictWithKeyPhrases({ kind, statement }, classified, buildKeyPhraseIndex(byKind));
+        const matches = Array.isArray(verdict.matches) && verdict.matches.length > 0
+          ? verdict.matches
+          : (verdict.match ? [verdict.match] : []);
         const insert = (label) => {
           const row = store.insertFact({
             scope,
@@ -510,16 +514,40 @@ export function createTools({
           };
         };
         if (verdict.verdict === 'skip' && verdict.match !== null) return reinforce(verdict.match, 'reinforced');
-        if (verdict.verdict === 'ask' && verdict.match !== null) {
-          const target = verdict.match;
+        if (verdict.verdict === 'ask' && matches.length > 0) {
+          // M3（v0.7.22）：升级为 ask 与最终裁决结果各写一条审计（既有 action='USED'）。
+          appendDedupeAudit(store, {
+            scope,
+            phase: 'upgrade',
+            keyPhrase: verdict.keyPhrase ?? null,
+            matches,
+            actor: 'user',
+            at,
+          });
           // L5（v0.7.18 复核增量 (b)）：只在真正发起 judge 调用时 +1。`judgeFn === null` 时
           // `judgeVerdict` 直接返回 null、没有 LLM 调用，计入会与本版 CHANGELOG 的
           // 「只计真实裁决调用」矛盾（用户意图是观察 LLM 成本）；生产恒注入 judge
           // （`src/index.js` 的 createTools 接线），故对生产行为零影响。
           if (judgeFn !== null) bumpDedupeJudge(scope);
-          const judged = await judgeVerdict(statement, typeof target.statement === 'string' ? target.statement : '');
-          if (judged === 'same') return reinforce(target, 'reinforced');
-          if (judged === 'update') {
+          const decision = await judgeVerdict(statement, matches);
+          const candidateNumber = Number.isInteger(decision?.candidate) ? decision.candidate : 1;
+          let target = decision?.verdict === 'same' || decision?.verdict === 'update'
+            ? (matches[candidateNumber - 1] ?? null)
+            : null;
+          let judgedVerdict = target === null ? 'new' : decision.verdict;
+          appendDedupeAudit(store, {
+            scope,
+            phase: 'verdict',
+            keyPhrase: verdict.keyPhrase ?? null,
+            matches,
+            actor: 'user',
+            at,
+            verdict: decision === null ? 'failed' : judgedVerdict,
+            candidate: decision?.candidate ?? null,
+            targetId: target?.id ?? null,
+          });
+          if (judgedVerdict === 'same' && target !== null) return reinforce(target, 'reinforced');
+          if (judgedVerdict === 'update' && target !== null) {
             // 用户红线：pinned 不得被 update supersede；退化为插新条（不阻断显式写入）。
             const existing = typeof store.getFact === 'function' ? store.getFact(target.id) : null;
             if (existing?.salience === 'pinned') {

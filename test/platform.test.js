@@ -368,6 +368,7 @@ test('capabilities 反映宿主能力', () => {
     turnStopping: true,
     timer: true,
     compaction: true,
+    toolPairing: false,
     sessionController: true,
     threadTools: true,
     archive: true,
@@ -397,6 +398,16 @@ test('capabilities 反映宿主能力', () => {
   const noSession = createAdapter(new FakeCtx({ missing: ['sessionController'] }));
   assert.equal(noSession.capabilities.sessionController, false);
   assert.equal(noSession.capabilities.threadTools, false);
+});
+
+test('capabilities.toolPairing：只有宿主 service 暴露 before/after 时才为真并透传', () => {
+  const ctx = new FakeCtx();
+  ctx.compaction.toolPairingBalancedBefore = (session, seq) => seq === 1;
+  ctx.compaction.toolPairingBalancedAfter = (session, seq) => seq === 1;
+  const adapter = createAdapter(ctx);
+  assert.equal(adapter.capabilities.toolPairing, true);
+  assert.equal(adapter.toolPairingBalancedBefore({ id: 's' }, 1), true);
+  assert.equal(adapter.toolPairingBalancedAfter({ id: 's' }, 2), false);
 });
 
 const missingCases = [

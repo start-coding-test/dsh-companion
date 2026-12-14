@@ -130,7 +130,7 @@ test('V70-M2：config.consolidate.existingFactsLimit 默认 12、边界与越界
 
 test('V70-L2：mirror debug 日志在 query 之后、空召回 early return 之前', () => {
   const source = readFileSync(new URL('../src/index.js', import.meta.url), 'utf8');
-  const queryIndex = source.indexOf('const query = lastUserText(messages).slice(0, 200);');
+  const queryIndex = source.indexOf('const query = (queryInfo?.text ?? lastUserText(messages)).slice(0, RECALL_QUERY_MAX_CHARS);');
   const debugIndex = source.indexOf('mirror debug');
   const emptyReturnIndex = source.indexOf("if (!Array.isArray(recalled?.items) || recalled.items.length === 0) {");
   assert.ok(queryIndex > 0 && debugIndex > 0 && emptyReturnIndex > 0);

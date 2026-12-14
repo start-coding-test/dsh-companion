@@ -2,6 +2,45 @@
 
 本文件记录 dsh-companion 的用户可见变化。版本号遵循语义化版本；MVP 阶段仍为 `0.x`。
 
+## [0.7.22] - 2026-12-14
+
+修 surface 配平索引失步后的永久卡死、旧回填块复核与 deep-sleep 假巩固，收紧召回并补齐逐条审计。基线 v0.7.21（`19d7252`），分支 `feat/v0413`；**不改 schema**，`SCHEMA_VERSION` 保持 **16**，无新增表/列/CHECK。
+
+### Fixed
+
+- **H1：surface 配平索引失步后可以自愈，不再永久卡在 `unbalanced-boundary`。**
+  - `rebuild` 只用 `event.seq` 建 `seq → 记录` 表，不再拿 `surface.nodes[index]` 给事件猜 seq；任一事件缺数值 `seq` 时本次 rebuild 判失败（保留待重试标记），不启用半张错表。
+  - 快照任一处 `missing`/`incomplete` 都先强制 `readSurface` 重建一次（不再受此前只重建一次的限制）；重建后仍缺就本轮不选区、不落刀，累计 `surfaceMissingSkips` 并 warn。`planRegion` 同时返回 `incomplete`/`untrusted`。
+  - 连续 3 次 `unbalanced-boundary` 自动强制重建（有 session 时当轮重建重试，否则留到下一轮 pre-step）；每再累计 3 次再强制一次。宿主 `compactRegion` 返回 balanced boundary 类错误也立即强制重建并保留待重试标记。`/状态` 增加「配平索引」行：连续次数、最近 forceRebuild 时刻、当前 missing（有 incomplete 时附注）。
+  - 宿主若在 compaction service（或 `toolPairing` 子对象）上暴露 `toolPairingBalancedBefore/After`，适配层置 `capabilities.toolPairing=true` 并直接调用；宿主报错则整张快照不可信、不退回自算。宿主未暴露时保留插件自算，并新增同事件对拍用例（与宿主 `eventDelta`/`cutBalanced` 参考规则）。
+  - 新增只读 `/记忆 诊断 配平`（无参）：输出 surface 长度、missing（含 incomplete）、首个累计 toolDelta≠0 的 seq、最近一次 rebuild 时刻；不写库。QQ/命令层经同一入口。
+- **H2：持久化回填块送压缩前必须在新快照上复核。** `runBackfillCompaction` 在拿到新 surface 后调用与 pending 区间同一套 `alignPendingRegion` 收缩；收缩失败（例如起点落在 tool/result 或未闭合 tool-call 切口）就丢弃 pending 并在同窗口重选，绝不调用 `compactRegion`。收缩成功则把收缩后的起止 seq 送宿主。宿主确定性拒绝时 warn 日志同时带 chunk 首尾 `chunkStartSeq/chunkEndSeq`、实际发送端点、`deterministic` 与 `localAlignment`（新快照上的本地配平结果）；边界类拒绝走 H1 的强制重建路径。
+- **M1：deep-sleep 重启后不再只看内存 transcript。** `deepConsolidate` 删掉「mainTranscript 为空即 nothing-to-consolidate」的提前返回；改为按 main 快照水位之后是否存在真实 user/assistant 正文（复用巩固的 `hasConsolidatableText`，纯 `[tool call]` 占位、注入块不算）判断，并把快照 `regionText` 交给模型。找不到快照时可用缓存的 main agent 或已持久化的 main session id 对应活 agent 现读 surface。12-05 的 `cs_653bf604 deep upto 15291 status=written` 经核对来自 `runDeepSleep` 末尾**无条件**插入的 kind=deep 标记行（不是 `consolidate()` 写成功）；现在仅当 `deepConsolidate` 确实写出非空巩固时才补该行，空区间/无模型/无窗口不再伪造 written。
+- **M2：召回跑题注入收敛。** 短查询（`<20` 码点）最多注入 **5** 条，且实际 `[相关记忆]` 渲染块（含标记/行前缀）按码点 **≤1500** 字；按相关度先限条数，再逐条减到实际装配满足字数上限，超长查询维持原预算口径。召回查询先剥掉同一消息内嵌的 `[相关记忆]…[/相关记忆]` 块，并跳过所有已知注入消息；同一真实 user 消息 id/rpcId 只会作为查询使用一次，定时轮没有新用户消息时不会拿上一轮注入或旧消息重查。
+  - 新增 `memory/quality.js` 读侧过滤：标题为 `time context`/时间上下文、或正文只剩工具调用占位的历史情景不进召回；`consolidated`/`inferred` 来源、陈述为「助手拒绝/无法生成某内容」的过程性事实不进召回（`user_explicit` 亲口写入不受影响）。巩固提示词明确禁止为 time context、纯工具调用生成 episode，并把排障记录收窄为最终结论与反面教训、不记中间尝试；模型仍产出垃圾 episode 时在落库前丢掉该 episode。
+- **M3：同关键串的前 3 条命中都进入查重裁决，不按 key 直接合并。** `upgradeVerdictWithKeyPhrases` 返回 `match`（兼容旧调用）与 `matches`（前 3 条、去重）；judge 提示词逐条列出候选，要求 `same/update` 用 `candidate`（1 起始）选出最匹配的一条；`null`（旧输出未给）默认第 1 条，而显式非法/越界 candidate 保守退回 `new`。`memory_write` 与巩固两条路径都按选中的目标强化/取代其余同 key 事实保持并存。每次升级为 ask 及最终裁决各写一条 `memory_events`（既有 `action='USED'`、`table_name='dedupe'`、reason `dedupe_ask_upgrade`/`dedupe_verdict`，detail 记录候选 id/kind、keyPhrase、candidate、verdict、targetId），不扩枚举、不写正文。提示词补「排障只记最终结论与反面教训」。
+- **M4：巩固写 fact 逐条审计。** `consolidate` 每次 `insertFact` 成功后在同一事务内写一条 `action='ADD'、table_name='facts'、row_id=<新事实id>` 的事件，附 `consolidation_id`（及其 `source_episode_id`）；重复 key 跳过不写。既有聚合审计保留。
+- **L1：巩固日志带区间 token 量。** `consolidation written` / `consolidation empty` / `consolidation failed` 日志新增 `start_seq`、`end_seq`、`tokens`（来自 `planRegion`/重试沿用的 regionTokens），便于 60s 告警时直接对照输入规模；不改耗时口径、不设新超时、不自动切段。
+- **L2：govern-dedupe 用量入账补 source。** `governDedupeAuto` 的模型 `onUsage` 改传 `{source:'consolidate', requestId:'govern-dedupe'}`（沿用合法枚举，不扩 schema），不再因缺 source 被 `recordTokenUsage` 拒绝；`/成本`/账本可按 request_id 区分治理查重。
+
+### Tests
+
+新增 6 个测试文件、25 例；另在 `platform.test.js` 加 1 例宿主配对能力接线。均标注非真机证据（替身覆盖边界、缺陷命中与回归）：
+
+- **H1（`test/v0722-h1.test.js`，8 例）**：readSurface 事件错位一位（只信 event.seq）及修复后下一轮回填；事件无 seq 时 rebuild 失败；插件/宿主配平规则对拍；platform 暴露宿主配对判定时采用之，抛错不退回自算；连续 3 次 unbalanced-boundary 当轮强制重建恢复；missing 在已重建过仍缺时跳过并计数；`/状态` 健康行 + `/记忆 诊断 配平` 四项只读输出；宿主 compactRegion 报 balanced boundary 时立即强制重建。`test/platform.test.js` 锁 `capabilities.toolPairing` 仅在 compact service 暴露 before/after 时为真并透传。
+- **H2（`test/v0722-h2.test.js`，3 例）**：持久化坏起点块不调 compactRegion 并同窗口重选；合法收缩端点送宿主；宿主确定性拒绝日志含 chunk 首尾/localAlignment。
+- **M1（`test/v0722-m1.test.js`，2 例）**：重启后 transcript 为空、快照水位后有正文仍调用模型并推进水位；水位后仅工具/注入时不巩固、不写 deep/written 假行。
+- **M2（`test/v0722-m2.test.js`，4 例）**：短查询实际注入 ≤5 条且整块 ≤1500 码点；召回注入/内嵌块不充当查询且同消息 id 不二次查询；time context/纯工具情景读侧不召回、巩固不生成；拒绝生成类过程事实不召回而 user_explicit 保留。
+- **M3（`test/v0722-m3.test.js`，5 例）**：前 3 条均进 judge 且 candidate 命中第 2 条旧事实；judge=new 时并存；越界 candidate 回退 new；`memory_write` 同路径审计；候选提示词格式。
+- **M4/L1/L2（`test/v0722-m4-l.test.js`，3 例）**：每条 fact 插入一条 ADD 审计并带 consolidation_id；巩固成功日志带 seq/token；govern-dedupe 写入 `token_usage` 的 source/request_id/用量。
+
+为配合本次行为修正，同步更新既有回归：`test/e2e/apply-turn.test.js`（深睡无正文不再期望一条 deep/status=written 行，改验本地日期审计 day）、`test/e2e/persona-card.test.js`（`/状态` 多一行配平健康后的索引/过滤）、`test/v071.test.js`（查询来源语句改名）。
+
+```text
+Linux Node v24.22.2 / npm 11.19.1：UTC、Asia/Shanghai、America/New_York 三时区各跑一遍
+npm test，三遍均 exit=0，均为 tests 1828 / suites 68 / pass 1828 / fail 0。
+```
+
 ## [0.7.21] - 2026-11-26
 
 修现网时间单位、遗忘审计、查重入账与巩固跨 kind 查重，另含四项低优先级排障改进。基线 v0.7.20（`58e951f`），`SCHEMA_VERSION` 保持 **16**；不加表、不加列、不改 CHECK。唯一 DDL 例外是 H2 存量审计修复：经用户 2026-11-26 明确授权，仅在同一事务内临时摘除并原样恢复 `memory_events.ev_no_update`，不改表结构，也不碰 `ev_no_delete`。

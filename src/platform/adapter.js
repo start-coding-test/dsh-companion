@@ -301,6 +301,15 @@ export function createAdapter(ctx, opts = {}) {
     get compaction() {
       return typeof service('compaction')?.compactRegion === 'function';
     },
+    /**
+     * 宿主若在 compaction service（或其 toolPairing 子对象）上暴露
+     * toolPairingBalancedBefore/After，则可直接采用宿主判定；当前 0.2.2-rc.5
+     * 只导出同名模块函数、service 上没有，故通常为 false，调用方保留自算。
+     * @returns {boolean}
+     */
+    get toolPairing() {
+      return pairingHost() !== null;
+    },
     get sessionController() {
       return hasThreadControl();
     },
@@ -535,6 +544,51 @@ export function createAdapter(ctx, opts = {}) {
       throw unavailable('no-compaction', 'ctx.compaction.compactRegion()');
     }
     return impl.compactRegion(start, end, agent, signal);
+  }
+
+  /**
+   * 可选宿主配平判定。只读现存 service 上的公开方法，不去 import 平台内部包；
+   * 有的宿主/嵌入方直接挂出两个方法，有的挂在 service.toolPairing 下。
+   * @returns {null|{before: Function, after: Function}}
+   */
+  function pairingHost() {
+    const impl = service('compaction');
+    if (typeof impl?.toolPairingBalancedBefore === 'function'
+      && typeof impl?.toolPairingBalancedAfter === 'function') {
+      return {
+        before: impl.toolPairingBalancedBefore.bind(impl),
+        after: impl.toolPairingBalancedAfter.bind(impl),
+      };
+    }
+    const nested = impl?.toolPairing;
+    if (typeof nested?.balancedBefore === 'function'
+      && typeof nested?.balancedAfter === 'function') {
+      return {
+        before: nested.balancedBefore.bind(nested),
+        after: nested.balancedAfter.bind(nested),
+      };
+    }
+    return null;
+  }
+
+  /**
+   * @param {object} session
+   * @param {number} seq
+   * @returns {boolean|undefined} undefined = 宿主未暴露，调用方退回自算
+   */
+  function toolPairingBalancedBefore(session, seq) {
+    const host = pairingHost();
+    return host === null ? undefined : host.before(session, seq);
+  }
+
+  /**
+   * @param {object} session
+   * @param {number} seq
+   * @returns {boolean|undefined}
+   */
+  function toolPairingBalancedAfter(session, seq) {
+    const host = pairingHost();
+    return host === null ? undefined : host.after(session, seq);
   }
 
   /**
@@ -1136,6 +1190,8 @@ export function createAdapter(ctx, opts = {}) {
     onTurnStopping,
     every,
     compactRegion,
+    toolPairingBalancedBefore,
+    toolPairingBalancedAfter,
     pruneToolResults,
     createSession,
     prompt,

@@ -116,15 +116,53 @@ export function buildDedupeJudgePrompt(pairs) {
     '你在做记忆事实查重。下面每一组是「新抽出的事实」与「库里已有的相似事实」。',
     '判断每组是不是同一件事的不同说法，只输出 JSON，不要解释。',
     'verdict 取值：same（完全是同一件事，只是措辞不同）/ update（旧事实被新事实取代或需要更新数值、状态）/ new（不同的事）。',
-    '输出格式：{"items":[{"index":1,"verdict":"same"}]}（index 从 1 开始，必须覆盖每一组）。',
+    '输出格式：{"items":[{"index":1,"verdict":"same","candidate":1}]}（index 从 1 开始，必须覆盖每一组；有多个候选时 candidate 必填且从 1 开始，new 可省略）。',
   ];
   pairs.forEach((pair, index) => {
     lines.push('');
     lines.push(`[${index + 1}]`);
     lines.push(`新事实：${pair.fact}`);
-    lines.push(`已有事实：${pair.existing}`);
+    const matches = Array.isArray(pair.matches) ? pair.matches : null;
+    if (matches !== null && matches.length > 0) {
+      lines.push('已有候选（verdict=same/update 时必须用 candidate 指出最匹配的一项）：');
+      matches.forEach((match, offset) => {
+        lines.push(`  ${offset + 1}. id=${match?.id ?? ''} kind=${match?.kind ?? ''}：${match?.statement ?? ''}`);
+      });
+    } else {
+      lines.push(`已有事实：${pair.existing ?? ''}`);
+    }
   });
   return lines.join('\n');
+}
+
+/**
+ * 解析带候选编号的查重裁决（v0.7.22）。
+ *
+ * 兼容旧模型/旧测试：没有 candidate 的 same/update 默认第 1 个候选。
+ * `candidate` 显式给出但非法时由调用方结合候选数组决定退回 new，避免乱合并。
+ * @param {unknown} payload 已解析的 JSON
+ * @param {number} expected
+ * @returns {Array<{verdict:'same'|'update'|'new', candidate:number|null}>|null}
+ */
+export function parseDedupeDecisions(payload, expected) {
+  const items = Array.isArray(payload?.items) ? payload.items : null;
+  if (items === null || !Number.isInteger(expected) || expected <= 0) return null;
+  const decisions = new Array(expected).fill(null);
+  for (const item of items) {
+    const index = Number(item?.index ?? item?.i);
+    const verdict = typeof item?.verdict === 'string' ? item.verdict.trim().toLowerCase() : '';
+    if (!Number.isInteger(index) || index < 1 || index > expected) continue;
+    if (verdict !== 'same' && verdict !== 'update' && verdict !== 'new') continue;
+    let candidate = null;
+    if (Object.prototype.hasOwnProperty.call(item ?? {}, 'candidate')) {
+      const raw = Number(item.candidate);
+      // 显式给出但非法的 candidate 用 0 表示；与「旧输出没给 candidate」的
+      // null 区分，调用方据此保守退回 new，而不是擅自选第 1 条合并。
+      candidate = Number.isInteger(raw) && raw >= 1 ? raw : 0;
+    }
+    decisions[index - 1] = { verdict, candidate };
+  }
+  return decisions.map((decision) => decision ?? { verdict: 'new', candidate: null });
 }
 
 /**
@@ -134,18 +172,8 @@ export function buildDedupeJudgePrompt(pairs) {
  * @returns {Array<'same'|'update'|'new'>|null}
  */
 export function parseDedupeVerdicts(payload, expected) {
-  const items = Array.isArray(payload?.items) ? payload.items : null;
-  if (items === null || !Number.isInteger(expected) || expected <= 0) return null;
-  const verdicts = new Array(expected).fill(null);
-  for (const item of items) {
-    const index = Number(item?.index ?? item?.i);
-    const verdict = typeof item?.verdict === 'string' ? item.verdict.trim().toLowerCase() : '';
-    if (!Number.isInteger(index) || index < 1 || index > expected) continue;
-    if (verdict !== 'same' && verdict !== 'update' && verdict !== 'new') continue;
-    verdicts[index - 1] = verdict;
-  }
-  // 缺项按 new 保守补：宁可多写一条，也不误删/误合并。
-  return verdicts.map((verdict) => verdict ?? 'new');
+  const decisions = parseDedupeDecisions(payload, expected);
+  return decisions === null ? null : decisions.map((decision) => decision.verdict);
 }
 
 // ---------------------------------------------------------------- M1（v0.7.17）
@@ -279,7 +307,66 @@ export function upgradeVerdictWithKeyPhrases(fact, verdict, index) {
   for (const phrase of extractKeyPhrases(fact?.statement)) {
     const hits = index.get(phrase.toLowerCase());
     if (!Array.isArray(hits) || hits.length === 0) continue;
-    return { verdict: 'ask', match: hits[0], score: verdict.score, keyPhrase: phrase };
+    // M3（v0.7.22）：同一关键串命中可能有多个不同的旧事实（cfg 1.6 / cfg 1.0 就是
+    // 同 key 不同事实）。只给 hits[0] 会把真正该比对的那条挡在裁决外；前 3 条一起
+    // 交 judge，由模型用 candidate 选出最匹配的一条，绝不按同 key 直接合并。
+    const matches = [];
+    const seen = new Set();
+    for (const hit of hits) {
+      const identity = `${hit?.kind ?? ''}\u0000${hit?.id ?? ''}`;
+      if (seen.has(identity)) continue;
+      seen.add(identity);
+      matches.push(hit);
+      if (matches.length >= 3) break;
+    }
+    return {
+      verdict: 'ask',
+      match: matches[0],
+      matches,
+      score: verdict.score,
+      keyPhrase: phrase,
+    };
   }
   return verdict;
+}
+
+/**
+ * M3（v0.7.22）：为一次 ask 升级/裁决写一条 memory_events 审计（零 DDL）。
+ * 只用既有 action='USED'、table_name='dedupe'；失败静默，不阻断写入/巩固。
+ * @param {object} store
+ * @param {{scope?:string|null, phase:'upgrade'|'verdict', keyPhrase?:string|null,
+ *   matches?:object[], actor?:string, at?:number|null, verdict?:string|null,
+ *   candidate?:number|null, targetId?:string|null, error?:string|null}} input
+ * @returns {boolean}
+ */
+export function appendDedupeAudit(store, input = {}) {
+  if (store === null || typeof store?.appendEvent !== 'function') return false;
+  try {
+    const candidates = Array.isArray(input.matches) ? input.matches : [];
+    store.appendEvent({
+      ...(Number.isFinite(input.at) ? { at: input.at } : {}),
+      action: 'USED',
+      table_name: 'dedupe',
+      row_id: input.targetId ?? candidates[0]?.id ?? null,
+      actor: input.actor ?? 'consolidator',
+      reason: input.phase === 'upgrade' ? 'dedupe_ask_upgrade' : 'dedupe_verdict',
+      detail_json: JSON.stringify({
+        kind: 'dedupe',
+        phase: input.phase ?? 'verdict',
+        scope: input.scope ?? null,
+        keyPhrase: input.keyPhrase ?? null,
+        candidates: candidates.map((match) => ({
+          id: match?.id ?? null,
+          kind: match?.kind ?? null,
+        })),
+        verdict: input.verdict ?? null,
+        candidate: input.candidate ?? null,
+        targetId: input.targetId ?? null,
+        ...(input.error ? { error: String(input.error) } : {}),
+      }),
+    });
+    return true;
+  } catch {
+    return false;
+  }
 }

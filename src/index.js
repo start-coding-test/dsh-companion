@@ -37,7 +37,9 @@ import {
   isConfirmation,
   overlapRatio,
 } from './memory/reinforce.js';
-import { buildConsolidationPrompt, consolidate, planConsolidation } from './memory/consolidate.js';
+import {
+  buildConsolidationPrompt, consolidate, hasConsolidatableText, planConsolidation,
+} from './memory/consolidate.js';
 import {
   applyAutoDedupe,
   buildAutoDedupePrompt,
@@ -159,6 +161,7 @@ import {
   createSurfaceIndex,
   firstReplaceableIndex,
   isInjectedRecord,
+  pairingCutsOf,
   planRegion,
   surfaceSeqs,
   watermarkAfterCompact,
@@ -217,6 +220,13 @@ function readPluginVersion() {
 
 /** 召回预算（R-SES-07：注入 ≤2050 tokens；总量由 config.workingMemoryTokens 控制）。 */
 const RECALL_BUDGET_TOKENS = 2050;
+
+/** M2（v0.7.22）：短查询注入上限（按码点计；含 `[相关记忆]` 包装与行前缀）。 */
+const SHORT_RECALL_QUERY_CHARS = 20;
+const SHORT_RECALL_MAX_ITEMS = 5;
+const SHORT_RECALL_MAX_CHARS = 1500;
+/** M2：单次召回查询最多取 200 个 UTF-16 码元（沿用既有口径）。 */
+const RECALL_QUERY_MAX_CHARS = 200;
 
 /**
  * v0.7.7 阶段 5（T120-M2）：线程会话召回 main 事实时放行的 kind 白名单。
@@ -365,6 +375,9 @@ const DELIVERY_ERROR_KIND = 'delivery_error';
 const TRANSCRIPT_MAX_MESSAGES = 40;
 const TRANSCRIPT_MAX_CHARS = 6000;
 
+/** H1（v0.7.22）：连续 unbalanced-boundary 达到该次数后强制全量重建配平索引。 */
+const UNBALANCED_BOUNDARY_REBUILD_THRESHOLD = 3;
+
 /** 备份保留份数（t23 L2：按日期滚动）。 */
 const BACKUP_KEEP = 7;
 
@@ -393,7 +406,7 @@ const COMMAND_ALIASES = Object.freeze([
   Object.freeze({
     name: 'memory',
     definitionId: 'dsh-companion/command-memory',
-    description: '查看或管理长期记忆（对应 /记忆；子命令 列表|改|治理|导出|周报）',
+    description: '查看或管理长期记忆（对应 /记忆；子命令 列表|改|治理|导出|周报|回填|诊断 配平）',
     prefix: '/记忆',
     // M1（v0.7.18）：声明 input 让 Web UI 在 `/memory` 之后接受子命令参数（宿主契约：
     // D:\dsh\resources\app.asar\dsh\node_modules\@deepseek-ai\dsh-commands\src\index.ts:68-69
@@ -875,6 +888,10 @@ function createWiringState({ platform, store, config, metrics, embedder = null, 
     surfaceSnapshotByScope: new Map(),
     /** N-H1：每个 scope 上一版（外部压缩前）的 surface seq，用于识别替换节点。 */
     prevSurfaceSeqsByScope: new Map(),
+    /** H1（v0.7.22）：每个 scope 的配平索引健康度（只读诊断/自愈触发用，不落库）。 */
+    surfaceHealthByScope: new Map(),
+    /** M2（v0.7.22）：已经作为召回查询使用过的真实 user 消息 id（定时轮不重查旧消息）。 */
+    recallQueryMessageIds: new Set(),
     /** 巩固水位：最近一次成功巩固的 surface seq；0 = 尚未巩固任何节点。 */
     watermarkSeq: 0,
     /** H3：每个 scope 各自的水位（切换 main/thread 时恢复）。 */
@@ -1296,6 +1313,7 @@ function registerCommands(platform, store, config, metrics, track, currentScope,
               timeZone: config.timezone,
               cwd: typeof platform.cwd === 'function' ? platform.cwd() : undefined,
               backfillPreview: () => buildBackfillPreview(state, store, config, scope),
+              surfaceDiagnostics: () => formatSurfacePairingDiagnostic(state, scope, config.timezone),
             });
             if (custom !== null) return { kind: 'success', text: custom };
           }
@@ -1392,6 +1410,8 @@ function registerCommands(platform, store, config, metrics, track, currentScope,
             dedupe: dedupeJudgeStatusOf(store, scope, zonedDayKey(platform.now(), config.timezone)),
             // T1（v0.7.19）：工具输出裁剪累计（只读 schema_meta；缺失/0 → 省行）。
             prune: pruneStatsOf(store, scope),
+            // H1（v0.7.22）：配平索引健康度（只读内存状态；旧调用方不传则省行）。
+            surfaceHealth: surfaceHealthView(state, scope),
             // V7-H1：每次命令调用时读能力位，不用 apply 时快照（宿主可能晚挂载）。
             threadsSupported: platform.capabilities.threadTools === true,
             // V3-M2：/状态 展示当前主会话与绑定模式。
@@ -2064,7 +2084,15 @@ async function runPreStep(state, payload) {
   }
 
   // H1：每步刷新 surface 快照（seq 列表 + 对齐的 token/文本索引）。
-  await refreshSurface(state, payload, usage?.nodes ?? null);
+  // H1（v0.7.22）：连续 unbalanced-boundary 达阈值后，在下一轮 pre-step 入口
+  // 先强制全量重建一次（普通增量记录不足以纠正已失步的索引）。
+  const surfaceHealth = surfaceHealthOf(state, scope);
+  const forceSurfaceRebuild = surfaceHealth.forceRebuildRequested === true;
+  await refreshSurface(state, payload, usage?.nodes ?? null, { forceRebuild: forceSurfaceRebuild });
+  if (forceSurfaceRebuild) {
+    surfaceHealth.forceRebuildRequested = false;
+    surfaceHealth.lastForcedStreak = surfaceHealth.unbalancedBoundaryStreak;
+  }
   // N-H1：平台自动压缩 / 用户 /compact 会让旧水位从 surface 消失；先重锚再谈巩固，
   // 否则 planRegion 永远返回 stale-watermark，该 scope 静默停摆。
   const snapshotBefore = state.surfaceSnapshotByScope.get(scope) ?? state.surfaceSnapshot;
@@ -2183,15 +2211,10 @@ async function refreshSurface(state, payload, measuredNodes = null, options = {}
       measured: measuredNodes,
       forceRebuild: options.forceRebuild === true,
     });
-    state.surfaceSnapshot = snapshot;
-    if (typeof state.currentScope === 'string' && state.currentScope !== '') {
-      const previous = state.surfaceSnapshotByScope.get(state.currentScope);
-      if (previous !== null && previous !== undefined && Array.isArray(previous.seqs)
-        && previous.seqs.length > 0) {
-        state.prevSurfaceSeqsByScope.set(state.currentScope, previous.seqs.slice());
-      }
-      state.surfaceSnapshotByScope.set(state.currentScope, snapshot);
-    }
+    const scope = typeof state.currentScope === 'string' && state.currentScope !== ''
+      ? state.currentScope
+      : SCOPE;
+    rememberSurfaceSnapshotForScope(state, scope, snapshot);
     return snapshot;
   } catch (error) {
     state.platform.log('debug', '[dsh-companion] surface snapshot failed', {
@@ -2199,6 +2222,205 @@ async function refreshSurface(state, payload, measuredNodes = null, options = {}
     });
     return null;
   }
+}
+
+/**
+ * 把新快照挂到当前 scope，并同步配平索引健康度（只读展示用）。
+ *
+ * @param {object} state
+ * @param {string} scope
+ * @param {object} snapshot
+ * @returns {void}
+ */
+function rememberSurfaceSnapshotForScope(state, scope, snapshot) {
+  if (!(state.surfaceSnapshotByScope instanceof Map)) state.surfaceSnapshotByScope = new Map();
+  if (!(state.prevSurfaceSeqsByScope instanceof Map)) state.prevSurfaceSeqsByScope = new Map();
+  const key = typeof scope === 'string' && scope !== '' ? scope : SCOPE;
+  const previous = state.surfaceSnapshotByScope.get(key);
+  if (previous !== null && previous !== undefined && Array.isArray(previous.seqs)
+    && previous.seqs.length > 0) {
+    state.prevSurfaceSeqsByScope.set(key, previous.seqs.slice());
+  }
+  state.surfaceSnapshotByScope.set(key, snapshot);
+  if (state.currentScope === key || state.currentScope === null || state.currentScope === undefined) {
+    state.surfaceSnapshot = snapshot;
+  }
+  const health = surfaceHealthOf(state, key);
+  health.missing = Number(snapshot?.missing) || 0;
+  health.incomplete = Number(snapshot?.incomplete) || 0;
+  if (Number.isFinite(snapshot?.lastRebuildAt)) health.lastRebuildAt = snapshot.lastRebuildAt;
+  if (Number.isFinite(snapshot?.lastForceRebuildAt)) {
+    health.lastForceRebuildAt = snapshot.lastForceRebuildAt;
+  }
+}
+
+/**
+ * 取（或建）某个 scope 的配平索引健康度。只在内存，不写 schema_meta。
+ * @param {object} state
+ * @param {string} scope
+ * @returns {{unbalancedBoundaryStreak:number, lastForceRebuildAt:number|null,
+ *   lastRebuildAt:number|null, missing:number, incomplete:number, missingSkips:number,
+ *   forceRebuildRequested:boolean, lastForcedStreak:number|null}}
+ */
+function surfaceHealthOf(state, scope) {
+  if (!(state.surfaceHealthByScope instanceof Map)) state.surfaceHealthByScope = new Map();
+  const key = typeof scope === 'string' && scope !== '' ? scope : SCOPE;
+  let health = state.surfaceHealthByScope.get(key);
+  if (health === undefined) {
+    health = {
+      unbalancedBoundaryStreak: 0,
+      lastForceRebuildAt: null,
+      lastRebuildAt: null,
+      missing: 0,
+      incomplete: 0,
+      missingSkips: 0,
+      forceRebuildRequested: false,
+      lastForcedStreak: null,
+    };
+    state.surfaceHealthByScope.set(key, health);
+  }
+  return health;
+}
+
+/**
+ * 用当前会话的最新日志在一次 snapshot 中显式强制重建（只重建索引，不选区）。
+ * @param {object} state
+ * @param {string} scope
+ * @param {object|null|undefined} session
+ * @returns {Promise<object|null>}
+ */
+async function rebuildSurfaceForScope(state, scope, session) {
+  if (state.surface === null || session === null || typeof session !== 'object') return null;
+  try {
+    const snapshot = await state.surface.snapshot(session, { forceRebuild: true });
+    rememberSurfaceSnapshotForScope(state, scope, snapshot);
+    return snapshot;
+  } catch (error) {
+    state.platform.log('warn', '[dsh-companion] surface force rebuild failed', {
+      scope,
+      message: error instanceof Error ? error.message : String(error),
+    });
+    return null;
+  }
+}
+
+/**
+ * H1（v0.7.22）：记录一次选区结果，维护「连续 unbalanced-boundary」并决定
+ * 是否需要在下一轮强制重建索引。任何非 unbalanced-boundary 的选区结果都会清零。
+ *
+ * @param {object} state
+ * @param {string} scope
+ * @param {string} reason planRegion 的 reason
+ * @returns {object} health
+ */
+function noteSurfacePlanOutcome(state, scope, reason) {
+  const health = surfaceHealthOf(state, scope);
+  if (reason !== 'unbalanced-boundary') {
+    // 重建本身失败不是「已恢复」：保留连续计数，下轮继续尝试自愈。
+    if (reason !== 'surface-rebuild-failed') {
+      health.unbalancedBoundaryStreak = 0;
+      health.lastForcedStreak = null;
+    }
+    return health;
+  }
+  health.unbalancedBoundaryStreak += 1;
+  if (health.unbalancedBoundaryStreak >= UNBALANCED_BOUNDARY_REBUILD_THRESHOLD) {
+    state.platform.log('warn', '[dsh-companion] unbalanced-boundary repeated; surface rebuild required', {
+      scope,
+      count: health.unbalancedBoundaryStreak,
+      threshold: UNBALANCED_BOUNDARY_REBUILD_THRESHOLD,
+    });
+    const lastForced = health.lastForcedStreak;
+    if (lastForced === null
+      || health.unbalancedBoundaryStreak - lastForced >= UNBALANCED_BOUNDARY_REBUILD_THRESHOLD) {
+      health.forceRebuildRequested = true;
+    }
+  }
+  return health;
+}
+
+/**
+ * 连续 unbalanced-boundary 达阈值时立刻强制重建；每累计 N 次最多强制一次，
+ * 避免索引持续损坏时每个 turn 都做 O(整段 log) 回填。
+ * @param {object} state
+ * @param {string} scope
+ * @param {object|null|undefined} session
+ * @returns {Promise<object|null>}
+ */
+async function forceRebuildForRepeatedUnbalanced(state, scope, session) {
+  const health = surfaceHealthOf(state, scope);
+  if (health.unbalancedBoundaryStreak < UNBALANCED_BOUNDARY_REBUILD_THRESHOLD) return null;
+  if (health.lastForcedStreak !== null
+    && health.unbalancedBoundaryStreak - health.lastForcedStreak < UNBALANCED_BOUNDARY_REBUILD_THRESHOLD) {
+    return null;
+  }
+  if (state.surface === null || session === null || typeof session !== 'object') return null;
+  health.lastForcedStreak = health.unbalancedBoundaryStreak;
+  health.forceRebuildRequested = false;
+  return rebuildSurfaceForScope(state, scope, session);
+}
+
+/**
+ * `/状态` 的配平健康快照（只读，不触发重建）。
+ * @param {object} state
+ * @param {string} scope
+ * @returns {{unbalancedBoundaryStreak:number,lastForceRebuildAt:number|null,missing:number,incomplete:number}}
+ */
+function surfaceHealthView(state, scope) {
+  const health = surfaceHealthOf(state, scope);
+  const snapshot = state.surfaceSnapshotByScope instanceof Map
+    ? state.surfaceSnapshotByScope.get(scope)
+    : null;
+  return {
+    unbalancedBoundaryStreak: health.unbalancedBoundaryStreak,
+    lastForceRebuildAt: health.lastForceRebuildAt,
+    missing: snapshot !== null && snapshot !== undefined
+      ? (Number(snapshot.missing) || 0)
+      : health.missing,
+    incomplete: snapshot !== null && snapshot !== undefined
+      ? (Number(snapshot.incomplete) || 0)
+      : health.incomplete,
+  };
+}
+
+/**
+ * H1（v0.7.22）：`/记忆 诊断 配平` 的只读文本（QQ/命令层共用）。
+ * 只读内存快照与健康度，不写库、不触发 readSurface。
+ * @param {object} state
+ * @param {string} scope
+ * @param {string} timeZone
+ * @returns {string}
+ */
+function formatSurfacePairingDiagnostic(state, scope, timeZone) {
+  const snapshot = state.surfaceSnapshotByScope instanceof Map
+    ? state.surfaceSnapshotByScope.get(scope)
+    : null;
+  const health = surfaceHealthOf(state, scope);
+  const seqs = Array.isArray(snapshot?.seqs) ? snapshot.seqs : [];
+  const records = Array.isArray(snapshot?.records) ? snapshot.records : [];
+  let open = 0;
+  let firstUnbalanced = null;
+  for (const record of records) {
+    open += Number(record?.toolDelta) || 0;
+    if (open !== 0) {
+      firstUnbalanced = record?.seq ?? null;
+      break;
+    }
+  }
+  const missing = snapshot !== null && snapshot !== undefined
+    ? (Number(snapshot.missing) || 0)
+    : health.missing;
+  const incomplete = snapshot !== null && snapshot !== undefined
+    ? (Number(snapshot.incomplete) || 0)
+    : health.incomplete;
+  const rebuiltAt = health.lastRebuildAt;
+  return [
+    '配平诊断（只读）',
+    `surface 长度：${seqs.length}`,
+    `missing：${missing}${incomplete > 0 ? `（incomplete ${incomplete}）` : ''}`,
+    `首个累计 toolDelta≠0 的 seq：${firstUnbalanced === null ? '无' : firstUnbalanced}`,
+    `最近一次 rebuild：${Number.isFinite(rebuiltAt) && rebuiltAt > 0 ? formatDateTime(rebuiltAt, timeZone) : '未执行'}`,
+  ].join('\n');
 }
 
 /**
@@ -3410,13 +3632,56 @@ async function runBackfillCompaction(state, payload, scope, pending) {
     forgetPendingBackfill(state, scope);
     return false;
   }
+  // H2（v0.7.22）：持久化 chunk 可能来自上一窗口/上次进程，不能再只凭端点还在
+  // surface 就送宿主。用与 pending_compact 同一把尺（系统词 + 工具配平切口）在
+  // 新快照上只收缩不扩张；收缩不出合法子区间就丢弃并由 maybeBackfill 重新选区。
+  const aligned = alignPendingRegion(snapshot, startIdx, endIdx);
+  const localAlignment = aligned === null
+    ? { balanced: false, startIdx, endIdx }
+    : {
+      balanced: true,
+      startIdx: aligned.startIdx,
+      endIdx: aligned.endIdx,
+      startSeq: seqs[aligned.startIdx],
+      endSeq: seqs[aligned.endIdx],
+    };
+  if (aligned === null) {
+    platform.log('warn', '[dsh-companion] backfill pending region has no balanced boundary; dropping and reselecting', {
+      scope,
+      startSeq: current.chunk.startSeq,
+      endSeq: current.chunk.endSeq,
+      localAlignment,
+    });
+    forgetPendingBackfill(state, scope);
+    // 同一窗口内立即重新扫描/登记，不让持久化旧块的坏切口拖到下一轮。
+    await maybeBackfill(state, payload, scope);
+    return false;
+  }
+  const compactStart = seqs[aligned.startIdx];
+  const compactEnd = seqs[aligned.endIdx];
   try {
-    await platform.compactRegion(current.chunk.startSeq, current.chunk.endSeq, payload?.agent);
+    await platform.compactRegion(compactStart, compactEnd, payload?.agent);
   } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    const boundaryFailure = BOUNDARY_COMPACTION_FAILURE.test(message);
+    // H2（v0.7.22）：确定性拒绝时日志必须同时留下「持久化 chunk 首尾」与
+    // 「本地在新快照上的配平判定」，方便与宿主错误原文对照。
     platform.log('warn', '[dsh-companion] backfill compactRegion failed', {
       scope,
-      message: error instanceof Error ? error.message : String(error),
+      chunkStartSeq: current.chunk.startSeq,
+      chunkEndSeq: current.chunk.endSeq,
+      startSeq: compactStart,
+      endSeq: compactEnd,
+      deterministic: DETERMINISTIC_COMPACTION_FAILURE.test(message),
+      localAlignment,
+      message,
     });
+    if (boundaryFailure) {
+      const health = surfaceHealthOf(state, scope);
+      health.forceRebuildRequested = true;
+      const refreshed = await rebuildSurfaceForScope(state, scope, payload?.agent?.session);
+      if (refreshed !== null) health.forceRebuildRequested = false;
+    }
     forgetPendingBackfill(state, scope);
     return false;
   }
@@ -3623,6 +3888,8 @@ function scheduleConsolidation(state, payload, scope = SCOPE) {
     // H1：窗口按 surface seq 算；快照在 pre-step 已刷新好，这里固定下来，
     // 避免后台任务运行时被下一轮 pre-step 的新快照覆盖。
     snapshot,
+    // H1（v0.7.22）：索引不可信时可在后台任务内用同一 session 强制重建。
+    session: payload?.agent?.session ?? null,
     // N1：surface 选区文本（含 role 标注），执行时交给 consolidate。
     regionText: region?.text ?? '',
     regionStartSeq: region?.startSeq ?? null,
@@ -3679,6 +3946,118 @@ function warnSkipOnce(state, reason, message, meta) {
   if (state.skipWarnReason === reason) return;
   state.skipWarnReason = reason;
   state.platform.log('warn', message, { reason, ...meta });
+}
+
+/**
+ * H1（v0.7.22）：按当前快照选区，并在索引不可信时做受控的强制重建重试。
+ *
+ * - 连续 unbalanced-boundary 达阈值：每累计 N 次强制重建一次（job 带 session 时
+ *   当轮就重试，恢复不用等下一轮）；
+ * - 选区含 missing/incomplete：若本快照还没有强制重建过且有 session，则重建一次
+ *   再选；仍不可信就本轮跳过、计数，绝不把不可信文本交给模型或压缩。
+ *
+ * @param {object} state
+ * @param {{scope:string, snapshot:object|null, session?:object|null}} job
+ * @returns {Promise<{snapshot:object|null, watermark:number, region:object|null, reason:string}>}
+ */
+async function selectConsolidationRegion(state, job) {
+  let snapshot = withoutRecallRecords(job.snapshot);
+  if (snapshot === null || snapshot === undefined) {
+    return { snapshot: null, watermark: 0, region: null, reason: 'no-surface' };
+  }
+  let watermark = ensureWatermark(state, job.scope, snapshot);
+  let plan = planRegion(snapshot, {
+    afterSeq: watermark,
+    budgetTokens: state.config.retainTokens,
+  });
+  let rebuiltSnapshot = false;
+  noteSurfacePlanOutcome(state, job.scope, plan.reason);
+  const session = job.session ?? null;
+  if (plan.reason === 'unbalanced-boundary') {
+    const rebuilt = await forceRebuildForRepeatedUnbalanced(state, job.scope, session);
+    if (rebuilt !== null) {
+      rebuiltSnapshot = true;
+      snapshot = withoutRecallRecords(rebuilt);
+      watermark = ensureWatermark(state, job.scope, snapshot);
+      plan = planRegion(snapshot, {
+        afterSeq: watermark,
+        budgetTokens: state.config.retainTokens,
+      });
+      noteSurfacePlanOutcome(state, job.scope, plan.reason);
+    }
+  }
+  const snapshotMissing = () => (Number(snapshot?.missing) || 0)
+    + (Number(snapshot?.incomplete) || 0);
+  // 快照里只要有 missing/incomplete，整张配平切口表都不可信（缺节点的
+  // toolDelta 会按 0 计，可能把缺失点之后的合法切口也算错），所以不只检查
+  // 选区内部：整张快照缺过就跳过并计数。planRegion 因此返回 null 时同样算。
+  const untrusted = () => snapshotMissing() > 0;
+  if (untrusted() && session !== null && snapshot?.rebuildAttempted !== true) {
+    const rebuilt = await rebuildSurfaceForScope(state, job.scope, session);
+    if (rebuilt !== null) {
+      rebuiltSnapshot = true;
+      snapshot = withoutRecallRecords(rebuilt);
+      watermark = ensureWatermark(state, job.scope, snapshot);
+      plan = planRegion(snapshot, {
+        afterSeq: watermark,
+        budgetTokens: state.config.retainTokens,
+      });
+      noteSurfacePlanOutcome(state, job.scope, plan.reason);
+    }
+  }
+  if (untrusted()) {
+    const health = surfaceHealthOf(state, job.scope);
+    health.missingSkips += 1;
+    state.metrics?.inc?.('surfaceMissingSkips');
+    const missing = plan.region === null ? snapshotMissing() : plan.region.missing;
+    const incomplete = plan.region === null ? 0 : (plan.region.incomplete ?? 0);
+    warnSkipOnce(state, 'surface-incomplete', '[dsh-companion] consolidation skipped: surface text incomplete', {
+      scope: job.scope,
+      missing,
+      incomplete,
+      count: plan.region?.count ?? 0,
+    });
+    return {
+      snapshot,
+      watermark,
+      region: null,
+      reason: 'surface-incomplete',
+      untrusted: true,
+      rebuilt: rebuiltSnapshot,
+    };
+  }
+  return { snapshot, watermark, region: plan.region, reason: plan.reason, rebuilt: rebuiltSnapshot };
+}
+
+/**
+ * M1（v0.7.22）：选区里是否有真实 user/assistant 文本（与 compact 选区的
+ * seqs/nodes 无关；只看 records 的 role/text，插件注入块不算）。
+ * @param {object|null|undefined} snapshot
+ * @param {{startIdx?:number, endIdx?:number}|null|undefined} region
+ * @returns {boolean}
+ */
+function hasConsolidatableDialogue(snapshot, region) {
+  const records = Array.isArray(snapshot?.records) ? snapshot.records : [];
+  const start = Number(region?.startIdx);
+  const end = Number(region?.endIdx);
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start) return false;
+  for (let index = start; index <= end && index < records.length; index += 1) {
+    const record = records[index];
+    if (record === null || typeof record !== 'object') continue;
+    const role = typeof record.role === 'string' ? record.role.toLowerCase() : '';
+    if (role !== 'user' && role !== 'assistant') continue;
+    if (isInjectedRecord(record)) continue;
+    if (typeof record.text === 'string' && record.text.trim() !== '') {
+      // 复用 consolidate 的 lineHasUserOrAssistantText 口径：纯 `[tool call …]`
+      // 占位行不算正文；同一条记录里还有自然语言时仍算正文。
+      for (const line of record.text.split(/\r?\n/u)) {
+        if (hasConsolidatableText({
+          transcript: [{ role, text: line, sourceKind: record.sourceKind }],
+        })) return true;
+      }
+    }
+  }
+  return false;
 }
 
 /**
@@ -3739,32 +4118,25 @@ async function executeConsolidationJob(state, job) {
     });
   } else {
     // V3-H1：登记时已过滤；重试/旧快照再兜一次（幂等）。
-    const snapshot = withoutRecallRecords(job.snapshot);
-    if (snapshot === null || snapshot === undefined) return;
-    const watermark = ensureWatermark(state, job.scope, snapshot);
-    const { region, reason } = planRegion(snapshot, {
-      afterSeq: watermark,
-      budgetTokens: config.retainTokens,
-    });
+    const selected = await selectConsolidationRegion(state, job);
+    const { region, reason } = selected;
     if (region === null) {
-      platform.log('debug', '[dsh-companion] consolidation window empty', {
-        reason,
-        watermark,
-        nodes: snapshot.seqs.length,
-      });
-      return;
-    }
-    if (region.missing > 0) {
-      // C5-M2：web 宿主只显示 info+，跳过原因用 warn；同一原因只在状态变化时打一次。
-      warnSkipOnce(state, 'surface-incomplete', '[dsh-companion] consolidation skipped: surface text incomplete', {
-        missing: region.missing,
-        count: region.count,
-      });
+      if (reason !== 'surface-incomplete') {
+        platform.log('debug', '[dsh-companion] consolidation window empty', {
+          reason,
+          watermark: selected.watermark,
+          nodes: Array.isArray(selected.snapshot?.seqs) ? selected.snapshot.seqs.length : 0,
+        });
+      }
       return;
     }
     // N1：优先使用登记时固定的选区文本，但只有边界与本次重算完全一致时才复用；
     // 水位/选区漂移时以当步 region.text 为准，绝不把错位文本交给模型。
-    const sameRegion = job.regionStartSeq === region.startSeq && job.regionEndSeq === region.endSeq;
+    // 本任务若在选区前强制重建过索引，旧快照上的固定文本可能同边界但正文已变，
+    // 必须改用新快照的 region.text，不能复用登记时的 regionText。
+    const sameRegion = selected.rebuilt !== true
+      && job.regionStartSeq === region.startSeq
+      && job.regionEndSeq === region.endSeq;
     startSeq = region.startSeq;
     endSeq = region.endSeq;
     regionTokens = region.tokens;
@@ -3867,6 +4239,9 @@ async function executeConsolidationJob(state, job) {
         scope: job.scope,
         upto_seq: result.upto_seq,
         trigger: job.trigger,
+        start_seq: startSeq,
+        end_seq: endSeq,
+        tokens: regionTokens,
       });
     } else {
       platform.log(sensitive > 0 ? 'warn' : 'info', '[dsh-companion] consolidation written', {
@@ -3875,6 +4250,10 @@ async function executeConsolidationJob(state, job) {
         sensitive,
         notice,
         trigger: job.trigger,
+        start_seq: startSeq,
+        end_seq: endSeq,
+        // L1（v0.7.22）：耗时超 60s 时至少能从日志直接看区间 token 量。
+        tokens: regionTokens,
       });
     }
     if (notice !== null) {
@@ -3901,6 +4280,10 @@ async function executeConsolidationJob(state, job) {
     };
     platform.log('warn', '[dsh-companion] consolidation failed', {
       trigger: job.trigger,
+      scope: job.scope,
+      start_seq: startSeq,
+      end_seq: endSeq,
+      tokens: regionTokens,
       message,
     });
     // A2：额度类错误退避到窗口 resetAt，避免失败重试把额度刷得更干。
@@ -4290,6 +4673,7 @@ function recordCompactionFloor(state, payload, scope) {
  * @deepseek-ai\dsh-compaction\src\tool-pairing.ts:52-60 的 `tool-pairing balance:`
  * 与 `... has no matching ... (corrupt surface)`，以及压缩后「不更小」的拒绝）。
  */
+const BOUNDARY_COMPACTION_FAILURE = /balanced boundary|tool-pairing balance|corrupt surface|no matching tool-call|no matching session event/i;
 const DETERMINISTIC_COMPACTION_FAILURE = /balanced boundary|not smaller|tool-pairing balance|corrupt surface|no matching tool-call|no matching session event/i;
 
 /**
@@ -4308,12 +4692,18 @@ const DETERMINISTIC_COMPACTION_FAILURE = /balanced boundary|not smaller|tool-pai
 function alignPendingRegion(snapshot, startIdx, endIdx) {
   const records = Array.isArray(snapshot?.records) ? snapshot.records : null;
   if (records === null) return null;
+  // H1（v0.7.22）：缺记录的节点没有可信 toolDelta，无法证明受影响的切口平衡；
+  // 所有经过这里的压缩路径（normal pending / backfill）都不得拿缺失快照落刀。
+  if (snapshot?.rebuildFailed === true || (Number(snapshot?.missing) || 0) > 0
+    || (Number(snapshot?.incomplete) || 0) > 0) return null;
+  const cuts = pairingCutsOf(snapshot);
+  if (cuts === null) return null;
   let from = firstReplaceableIndex(snapshot, startIdx);
   let to = endIdx;
   if (from > to) return null;
   // 每轮至少收缩一个节点，因此最多 records.length + 1 轮必收敛（防御性兜底）。
   for (let guard = 0; guard <= records.length + 1; guard += 1) {
-    const aligned = alignRegionToToolPairing(records, from, to);
+    const aligned = alignRegionToToolPairing(records, from, to, cuts);
     if (aligned === null) return null;
     const fenced = firstReplaceableIndex(snapshot, aligned.startIdx);
     if (fenced > aligned.endIdx) return null;
@@ -4744,6 +5134,21 @@ async function maybeCompact(state, payload, scope = SCOPE) {
     return;
   }
 
+  // H1（v0.7.22）：配平字段/正文仍缺的快照整张不可信：本轮跳过并计数，保留
+  // pending 等下一轮 forced rebuild，不丢弃也不把猜测的切口送给宿主。
+  if ((Number(snapshot.missing) || 0) + (Number(snapshot.incomplete) || 0) > 0) {
+    const health = surfaceHealthOf(state, scope);
+    health.missingSkips += 1;
+    state.metrics.inc('surfaceMissingSkips');
+    warnSkipOnce(state, 'surface-incomplete', '[dsh-companion] compaction skipped: surface text incomplete', {
+      scope,
+      missing: Number(snapshot.missing) || 0,
+      incomplete: Number(snapshot.incomplete) || 0,
+      nodes: seqs.length,
+    });
+    return;
+  }
+
   // V7-M1 + C120-H2：旧 pending 可能把起点记在 surface 节点 0（系统提示词）上，或
   // 落在工具调用/结果之间——宿主都会拒绝替换。所有 compactRegion 调用点都先做同一道
   // 收紧：跳过系统节点、收缩到工具配对平衡切口，区间为空就丢弃。
@@ -4839,6 +5244,14 @@ async function maybeCompact(state, payload, scope = SCOPE) {
       warnMs: config.timing?.compactWarnMs,
     });
     const message = error instanceof Error ? error.message : String(error);
+    // H1（v0.7.22）：宿主明确判边界不合法/索引失配时，立刻在下一轮前强制重建
+    // 一次（本 catch 内能拿到 session 就直接重建，失败则留给下一轮 pre-step）。
+    if (BOUNDARY_COMPACTION_FAILURE.test(message)) {
+      const health = surfaceHealthOf(state, scope);
+      health.forceRebuildRequested = true;
+      const refreshed = await rebuildSurfaceForScope(state, scope, payload?.agent?.session);
+      if (refreshed !== null) health.forceRebuildRequested = false;
+    }
     const deterministic = DETERMINISTIC_COMPACTION_FAILURE.test(message);
     const attempts = deterministic
       ? Math.max(1, readCompactionAttempts(store, scope, start, end))
@@ -5239,6 +5652,56 @@ export function recallScopes(store, scope) {
   };
 }
 
+/**
+ * M2（v0.7.22）：取本轮真正的用户查询，返回文本与消息稳定键。
+ *
+ * 跳过所有插件注入（source.kind 白名单 + 纯 IM 信封）；对同一消息内嵌的
+ * `[相关记忆]…[/相关记忆]` 先整段剔除，再取最后一条仍有正文的 user 消息。
+ * 这样即使上一轮召回被合进普通 user 消息，也不会再把召回文本当查询。
+ * @param {unknown[]} messages
+ * @returns {{text:string, key:string|null}|null}
+ */
+export function recallQueryOf(messages) {
+  if (!Array.isArray(messages)) return null;
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (message === null || typeof message !== 'object' || message.role !== 'user') continue;
+    if (isInjectedMessage(message)) continue;
+    const pieces = [];
+    if (Array.isArray(message.content)) {
+      for (const block of message.content) {
+        if (block?.type === 'text' && typeof block.text === 'string') {
+          const stripped = stripImEnvelopes(block.text).text;
+          if (stripped.trim() !== '') pieces.push(stripped);
+        }
+      }
+    } else if (message.type === 'text' && typeof message.text === 'string') {
+      const stripped = stripImEnvelopes(message.text).text;
+      if (stripped.trim() !== '') pieces.push(stripped);
+    }
+    if (pieces.length === 0 && typeof message.text === 'string' && !Array.isArray(message.content)) {
+      const stripped = stripImEnvelopes(message.text).text;
+      if (stripped.trim() !== '') pieces.push(stripped);
+    }
+    if (pieces.length === 0) continue;
+    const text = scrubRecallBlocks(pieces.join('\n')).trim();
+    if (text === '') continue;
+    if (
+      text.startsWith(RECALL_MARKER)
+      || text.startsWith(EMOTION_PROMPT_PREFIX)
+      || text.startsWith(REMINDER_TEXT_PREFIX)
+      || text.startsWith(REMINDER_TASK_PREFIX)
+    ) continue;
+    const key = typeof message.id === 'string' && message.id !== ''
+      ? `id:${message.id}`
+      : (typeof message.source?.rpcId === 'string' && message.source.rpcId !== ''
+        ? `rpc:${message.source.rpcId}`
+        : null);
+    return { text, key };
+  }
+  return null;
+}
+
 async function injectRecall(state, payload, messages, turnKey, scope = SCOPE) {
   const { store, platform, metrics, config } = state;
   const key = `${sessionIdOf(payload) ?? scope}:${turnKey ?? `step:${String(payload?.step ?? 'unknown')}`}`;
@@ -5247,7 +5710,17 @@ async function injectRecall(state, payload, messages, turnKey, scope = SCOPE) {
     state.turnSeen.add(key);
     return null;
   }
-  const query = lastUserText(messages).slice(0, 200);
+  const queryInfo = recallQueryOf(messages);
+  if (!(state.recallQueryMessageIds instanceof Set)) state.recallQueryMessageIds = new Set();
+  // M2（v0.7.22）：定时轮没有新的真实 user 消息时，messages 里只剩上一轮对话
+  // （包括上一轮注入）。同一消息 id 已经当过一次召回查询 → 本轮不查，不把旧注入
+  // 或旧用户话反复当新查询。
+  if (queryInfo?.key !== null && queryInfo?.key !== undefined
+    && state.recallQueryMessageIds.has(queryInfo.key)) {
+    state.turnSeen.add(key);
+    return null;
+  }
+  const query = (queryInfo?.text ?? lastUserText(messages)).slice(0, RECALL_QUERY_MAX_CHARS);
 
   // A7/V70-L2：排障开关。只记消息条数/信封条数/查询长度/来源 id，绝不记正文；
   // 放在 query 之后、任何 early return 之前，召回为空的回合也要有记录。
@@ -5280,6 +5753,12 @@ async function injectRecall(state, payload, messages, turnKey, scope = SCOPE) {
   }
 
   if (query === '') return null;
+  if (queryInfo?.key !== null && queryInfo?.key !== undefined) {
+    state.recallQueryMessageIds.add(queryInfo.key);
+    if (state.recallQueryMessageIds.size > 512) {
+      state.recallQueryMessageIds.delete(state.recallQueryMessageIds.values().next().value);
+    }
+  }
 
   let recalled;
   try {
@@ -5326,29 +5805,41 @@ async function injectRecall(state, payload, messages, turnKey, scope = SCOPE) {
   }
   if (Number.isInteger(recalled.vectorHits)) state.lastVectorHits = recalled.vectorHits;
 
-  const assembled = assemble({
-    sections: [],
-    boardText: '',
-    recallItems: recalled.items,
-    history: [],
-    userInput: query,
-    limits: {
-      workingMemoryTokens: config.workingMemoryTokens,
-      retainTokens: config.retainTokens,
-      boardTokens: 0,
-      recallTokens: RECALL_BUDGET_TOKENS,
-      summaryTokens: 0,
-    },
-  });
+  // M2（v0.7.22）：短查询最多 5 条，且实际注入块（含标记/前缀）按码点 ≤1500 字。
+  // 先限制条数，再逐条减到实际 assemble 渲染结果满足字数上限——不在截断后
+  // 私自丢正文，剩余项按 relevance 顺序自然留下。
+  const shortQuery = [...query].length < SHORT_RECALL_QUERY_CHARS;
+  let recallItems = shortQuery ? recalled.items.slice(0, SHORT_RECALL_MAX_ITEMS) : recalled.items;
+  let assembled;
+  let injection = '';
+  for (;;) {
+    assembled = assemble({
+      sections: [],
+      boardText: '',
+      recallItems,
+      history: [],
+      userInput: query,
+      limits: {
+        workingMemoryTokens: config.workingMemoryTokens,
+        retainTokens: config.retainTokens,
+        boardTokens: 0,
+        recallTokens: RECALL_BUDGET_TOKENS,
+        summaryTokens: 0,
+      },
+    });
+    injection = extractRecallBlock(assembled?.messages);
+    if (!shortQuery || [...injection].length <= SHORT_RECALL_MAX_CHARS || recallItems.length === 0) break;
+    recallItems = recallItems.slice(0, -1);
+  }
   if (assembled?.dropped?.recall > 0 || (assembled?.tokens?.recall ?? 0) > RECALL_BUDGET_TOKENS) {
     metrics.inc('overBudget');
   }
-  metrics.inc('recalls', recalled.items.length);
+  const recalledView = recallItems === recalled.items ? recalled : { ...recalled, items: recallItems };
+  metrics.inc('recalls', recallItems.length);
   state.turnSeen.add(key);
 
-  const injection = extractRecallBlock(assembled?.messages);
   if (injection === '') return null;
-  recordRecalledFacts(state, recalled, assembled, scope, platform.now());
+  recordRecalledFacts(state, recalledView, assembled, scope, platform.now());
   return { inject: [recallMessage(injection)] };
 }
 
@@ -6064,24 +6555,30 @@ async function runDeepSleep(state) {
 
   const at = Math.floor(now / 1000);
   const day = zonedDayKey(now, config.timezone);
-  try {
-    store.insertConsolidation({
-      scope: SCOPE,
-      session_id: `deep:${day}`,
-      // consolidations.kind 的 CHECK 只允许 nap/deep/forget_flush；
-      // 日粒度记在 session_id 与审计 detail 里。
-      kind: 'deep',
-      trigger: 'deep-sleep',
-      upto_seq: watermarkOf(state, SCOPE),
-      status: 'written',
-      started_at: at,
-      finished_at: at,
-    });
-  } catch (error) {
-    if (!/UNIQUE/iu.test(String(error?.message ?? error))) {
-      platform.log('warn', '[dsh-companion] deep-sleep consolidation row failed', {
-        message: error instanceof Error ? error.message : String(error),
+  // M1（v0.7.22）：旧实现无论 deepConsolidate 返回什么都写一条 status='written'
+  // 的 kind=deep 标记行——12-05 的「日志 written:false、库里却有 cs_653bf604
+  // deep upto 15291 status=written」正是这里写的（不是 consolidate() 写成功）。
+  // 只有真的写出一段非空巩固才补这条 deep 审计标记；空区间/无模型/无窗口都不写。
+  if (consolidated?.written === true && consolidated?.empty !== true) {
+    try {
+      store.insertConsolidation({
+        scope: SCOPE,
+        session_id: `deep:${day}`,
+        // consolidations.kind 的 CHECK 只允许 nap/deep/forget_flush；
+        // 日粒度记在 session_id 与审计 detail 里。
+        kind: 'deep',
+        trigger: 'deep-sleep',
+        upto_seq: watermarkOf(state, SCOPE),
+        status: 'written',
+        started_at: at,
+        finished_at: at,
       });
+    } catch (error) {
+      if (!/UNIQUE/iu.test(String(error?.message ?? error))) {
+        platform.log('warn', '[dsh-companion] deep-sleep consolidation row failed', {
+          message: error instanceof Error ? error.message : String(error),
+        });
+      }
     }
   }
   store.appendEvent({
@@ -6111,23 +6608,45 @@ async function deepConsolidate(state) {
   const { store, platform } = state;
   // D-3：deep-sleep 是「给主会话」的巩固，不能读 state.transcript（它属于最近一次
   // switchScope 解析出的会话；线程活跃时会被线程的转录覆盖，从而把线程内容写成主会话记忆）。
-  // 这里直接取 main 的作用域快照，找不到就按空处理。
+  // M1（v0.7.22）：进程重启后内存 transcriptByScope 为空，不再据此提前判空——真正的
+  // 依据是 main 快照里水位之后是否存在 user/assistant 正文（见下方 planRegion）。
   const mainTranscript = state.transcriptByScope instanceof Map
     ? (state.transcriptByScope.get(SCOPE) ?? [])
     : (state.transcriptScope === SCOPE ? state.transcript : []);
-  if (mainTranscript.length === 0) return { written: false, reason: 'nothing-to-consolidate' };
   // 定时器没有 payload：用 main 最近一次 pre-step 的快照（无快照说明没跑过 agent）。
-  const snapshot = state.surfaceSnapshotByScope.get(SCOPE)
+  let snapshot = state.surfaceSnapshotByScope.get(SCOPE)
     ?? (state.currentScope === SCOPE ? state.surfaceSnapshot : null);
+  let surfaceSession = state.lastAgent?.session ?? null;
+  if ((snapshot === null || snapshot === undefined || !(snapshot.seqs?.length > 0))
+    && state.surface !== null) {
+    // 「快照/会话日志」兜底：重启后若 main 已有 pre-step 缓存的 agent，或宿主能按
+    // 已持久化的 main session id 找到活 agent，就现读一次 surface 再判，不依赖内存转录。
+    let agent = state.lastAgent;
+    if ((agent === null || agent === undefined) && typeof platform.agentBySessionId === 'function') {
+      const mainId = currentMainSessionId(state);
+      if (mainId !== null) agent = platform.agentBySessionId(mainId);
+    }
+    if (agent?.session !== null && agent?.session !== undefined) {
+      surfaceSession = agent.session;
+      snapshot = await rebuildSurfaceForScope(state, SCOPE, agent.session);
+    }
+  }
   if (snapshot === null || snapshot.seqs.length === 0) {
     return { written: false, reason: 'no-surface' };
   }
-  const { region, reason } = planRegion(snapshot, {
-    afterSeq: ensureWatermark(state, SCOPE, snapshot),
-    budgetTokens: state.config.retainTokens,
+  const selected = await selectConsolidationRegion(state, {
+    scope: SCOPE,
+    snapshot,
+    session: surfaceSession,
   });
+  snapshot = selected.snapshot;
+  const { region, reason } = selected;
   if (region === null) return { written: false, reason };
-  if (region.missing > 0) return { written: false, reason: 'text-incomplete' };
+  // M1（v0.7.22）：以真实 user/assistant 正文为准；只有工具调用/注入块的区间
+  // 返回 nothing-to-consolidate，不调用模型、不写假巩固行。
+  if (!hasConsolidatableDialogue(snapshot, region)) {
+    return { written: false, reason: 'nothing-to-consolidate' };
+  }
   const llm = await resolveConsolidationLlm(state);
   if (typeof llm !== 'function') return { written: false, reason: 'no-llm' };
   try {
@@ -6136,6 +6655,9 @@ async function deepConsolidate(state) {
       scope: SCOPE,
       seqFrom: region.startSeq,
       seqTo: region.endSeq,
+      // 关键：把快照选区正文交给模型；只靠（重启后会为空的）内存转录会判空。
+      regionText: region.text,
+      transcript: mainTranscript,
       llm,
       now: Math.floor(platform.now() / 1000),
       // V7-L2：同一平台毫秒时钟计 duration_ms。
@@ -6292,7 +6814,13 @@ async function governDedupeAuto(state, nowMs) {
       // 复用阶段 1 落地的 purpose 接线，不发明第三个值（llm-deepseek 只对
       // 'compaction' 加压缩头，见宿主 dsh-llm-deepseek/src/adapter.ts:152）。
       purpose: 'companion-consolidate',
-      onUsage: (usage) => recordModelUsage(state, { purpose: 'govern-dedupe', usage }),
+      // L2（v0.7.22）：缺 source 时 usageRow/recordTokenUsage 会整条拒绝、只留 debug。
+      // 沿用 consolidate 枚举并用 requestId 保留“治理查重”来源，不扩 DDL。
+      onUsage: (usage) => recordModelUsage(state, {
+        source: 'consolidate',
+        requestId: 'govern-dedupe',
+        usage,
+      }),
     });
     verdicts = parseAutoDedupeVerdicts(parseDraftJson(text), pairs.length);
     if (verdicts === null) throw new Error('govern dedupe verdict JSON is invalid');
@@ -8329,6 +8857,7 @@ export function editMemoryFact({ store, scope = SCOPE, id, statement, now = Date
  *          cwd?: string, dir?: string}} input
  * @returns {string|null}
  * @param {() => string} [backfillPreview] H1-A：`/记忆 回填` 的只读预演渲染
+ * @param {() => string} [surfaceDiagnostics] H1：`/记忆 诊断 配平` 的只读诊断
  */
 export function handleMemoryCommand({
   text,
@@ -8339,6 +8868,7 @@ export function handleMemoryCommand({
   cwd,
   dir,
   backfillPreview,
+  surfaceDiagnostics,
 } = {}) {
   const body = String(text ?? '').replace(/^\/记忆/u, '').trim();
   const [verb] = body.split(/\s+/u);
@@ -8391,6 +8921,12 @@ export function handleMemoryCommand({
   if (verb === '回填' || verb === 'backfill') {
     if (typeof backfillPreview === 'function') return backfillPreview();
     return '回填预演：当前环境不可用（缺少会话 surface 或未接线）。';
+  }
+  if (verb === '诊断' || verb === 'diagnose') {
+    const rest = body.slice(verb.length).trim();
+    if (rest !== '配平' && rest !== 'pairing') return '用法：/记忆 诊断 配平（无参数）';
+    if (typeof surfaceDiagnostics === 'function') return surfaceDiagnostics();
+    return '配平诊断：当前环境不可用（缺少会话 surface 或未接线）。';
   }
 
   if (LEGACY_MEMORY_VERBS.includes(verb)) return null;
@@ -8468,6 +9004,12 @@ export {
   deliverBgFallback,
   // D21-M1（v0.7.10）：巩固区间合并入 pending，仅为单测可达（非公开 API）。
   rememberConsolidatedRegion,
+  // H1（v0.7.22）：选区自愈/缺文本跳过，仅为单测可达（非公开 API）。
+  selectConsolidationRegion,
+  formatSurfacePairingDiagnostic,
+  deepConsolidate,
+  runDeepSleep,
+  executeConsolidationJob,
   runCommitmentFollowups,
   runLightChat,
   stripImEnvelopes,

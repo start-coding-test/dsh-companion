@@ -175,6 +175,9 @@ token 四档须满足 `retainTokens < compactAtTokens < workingMemoryTokens < co
 - `/记忆 回填`：只读预演。列出可回填批数（每批 seq 区间 / tokens / 节点数）、水位后不可回填
   tokens、理论压后底上限、预计模型调用次数（每批 1 次巩固 + 1 次压缩摘要；巩固内的去重
   裁决 0..1 次/批未计入）。预演不写库、不推进游标、不调模型。
+- `/记忆 诊断 配平`（v0.7.22）：只读查看 surface 长度、missing 数、首个累计
+  toolDelta≠0 的 seq 与最近一次 rebuild 时刻；`/状态` 同步显示连续
+  unbalanced-boundary 次数、最近 forceRebuild 时刻与当前 missing 数。
 - `/状态`：配置了 `compact.backfill` 时多一行「回填：…」，显示开关、游标、今日批数、
   最近一次压后底。
 - `/状态`：当日发生过查重裁决时多一行「查重裁决（今日）：N 次」（计数在 `schema_meta` 的

@@ -20,6 +20,7 @@
 import {
   alignRegionToToolPairing,
   firstReplaceableIndex,
+  pairingCutsOf,
 } from './surface.js';
 
 /** schema_meta 里回填状态的键前缀（H1-A 只读，不写）。 */
@@ -153,6 +154,8 @@ export function planBackfillChunks(snapshot, options = {}) {
 
   const chunks = [];
   let index = from;
+  const cuts = pairingCutsOf(snapshot);
+  if (cuts === null) return { ...base, reason: 'unbalanced-boundary' };
   // terminal 只在真正无法继续时置位；budget/summary 只是本批结束，继续下一批。
   let terminal = null;
   while (index < watermarkIdx) {
@@ -173,7 +176,7 @@ export function planBackfillChunks(snapshot, options = {}) {
     let lastIdx = endIdx - 1;
     if (lastIdx < index) { terminal = terminal ?? 'no-chunk'; break; }
 
-    const aligned = alignRegionToToolPairing(records, index, lastIdx);
+    const aligned = alignRegionToToolPairing(records, index, lastIdx, cuts);
     if (aligned === null) { terminal = 'unbalanced-boundary'; break; }
     const fenced = firstReplaceableIndex(snapshot, aligned.startIdx);
     if (fenced > aligned.endIdx) { terminal = 'unbalanced-boundary'; break; }

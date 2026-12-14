@@ -229,7 +229,7 @@ test('同一 ctx 二次 apply 幂等，dispose 关闭 Store 并清掉 interval',
   assert.doesNotThrow(() => first.dispose(), 'dispose 必须幂等');
 });
 
-test('apply 生产路径：deep-sleep 每日补跑执行降级/FTS GC 并写 consolidations 与审计', async () => {
+test('apply 生产路径：deep-sleep 每日补跑执行降级/FTS GC 与审计（无可巩固正文不伪造 written 行）', async () => {
   // Asia/Shanghai 2026-11-04 04:30（默认 config.timezone）：deep-sleep 计划时刻 03:00
   // 落在 6h 补扫窗口内，且窗口判断与运行环境时区无关。
   const deepNow = Date.parse('2026-11-04T04:30:00+08:00');
@@ -265,9 +265,7 @@ test('apply 生产路径：deep-sleep 每日补跑执行降级/FTS GC 并写 con
     const run = temp.store.db
       .prepare("SELECT kind, trigger, session_id FROM consolidations WHERE trigger = 'deep-sleep' ORDER BY id DESC LIMIT 1")
       .get();
-    assert.ok(run, '深睡应写一条 consolidations 审计行');
-    assert.equal(run.kind, 'deep');
-    assert.match(run.session_id, /^deep:\d{4}-\d{2}-\d{2}$/u);
+    assert.equal(run, undefined, 'M1：written:false 时不得再伪造 deep/status=written 行');
 
     const event = temp.store.db
       .prepare("SELECT detail_json FROM memory_events WHERE reason = 'deep-sleep' ORDER BY id DESC LIMIT 1")
@@ -355,10 +353,11 @@ test('apply 生产路径：备份文件名用 config.timezone 的本地日期（
       '不应使用 UTC 日期 2026-11-03',
     );
 
-    const run = temp.store.db
-      .prepare("SELECT session_id FROM consolidations WHERE trigger = 'deep-sleep' ORDER BY id DESC LIMIT 1")
+    const deepEvent = temp.store.db
+      .prepare("SELECT detail_json FROM memory_events WHERE reason = 'deep-sleep' ORDER BY id DESC LIMIT 1")
       .get();
-    assert.equal(run.session_id, 'deep:2026-11-04', 'deep-sleep 的 session_id 也用本地日期');
+    assert.ok(deepEvent, '深睡运行仍写 memory_events 审计');
+    assert.equal(JSON.parse(deepEvent.detail_json).day, '2026-11-04', 'deep-sleep 审计 day 用本地日期');
   } finally {
     handle.dispose();
     temp.cleanup();

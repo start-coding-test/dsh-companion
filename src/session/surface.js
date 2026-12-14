@@ -220,6 +220,25 @@ export function toolPairingCuts(records) {
 }
 
 /**
+ * 当前快照的配平切口。
+ *
+ * 快照带 `pairingCuts` 时优先用它（platform 暴露宿主判定时由宿主算出，否则由
+ * `toolPairingCuts` 算出）；`pairingValid === false` 表示宿主判定或重建失败，
+ * 调用方不得退回自算冒险落刀。
+ * @param {{records?: object[], pairingCuts?: boolean[], pairingValid?: boolean}|null|undefined} snapshot
+ * @returns {boolean[]|null} null = 不可信，不能用于选区
+ */
+export function pairingCutsOf(snapshot) {
+  if (snapshot?.pairingValid === false) return null;
+  const records = Array.isArray(snapshot?.records) ? snapshot.records : [];
+  const cuts = snapshot?.pairingCuts;
+  if (Array.isArray(cuts) && cuts.length === records.length + 1) {
+    return cuts.map((value) => value === true);
+  }
+  return toolPairingCuts(records);
+}
+
+/**
  * @param {object|null} record
  * @returns {boolean} 是否 tool/result 节点（起点落在它上面会把结果和调用切开）
  */
@@ -237,16 +256,19 @@ function isToolResultRecord(record) {
  * @param {object[]} records
  * @param {number} startIdx
  * @param {number} endIdx
+ * @param {boolean[]|null} [cutsOverride] 已算好的配平切口（宿主判定可经此传入）；
+ *   不传则按 records 自算。null 表示不可信，直接返回 null。
  * @returns {{startIdx: number, endIdx: number, adjusted: boolean}|null}
  *   `null` 表示收缩后没有可用区间
  */
-export function alignRegionToToolPairing(records, startIdx, endIdx) {
+export function alignRegionToToolPairing(records, startIdx, endIdx, cutsOverride = undefined) {
   const list = Array.isArray(records) ? records : [];
   const start = Number(startIdx);
   const end = Number(endIdx);
   if (!Number.isInteger(start) || !Number.isInteger(end)) return null;
   if (start < 0 || end >= list.length || end < start) return null;
-  const cuts = toolPairingCuts(list);
+  const cuts = cutsOverride === undefined ? toolPairingCuts(list) : cutsOverride;
+  if (cuts === null || !Array.isArray(cuts) || cuts.length !== list.length + 1) return null;
   let from = start;
   while (from <= end && (cuts[from] !== true || isToolResultRecord(list[from]))) from += 1;
   let to = end;
@@ -287,6 +309,14 @@ export function planRegion(snapshot, options = {}) {
     ? Math.max(0, options.budgetTokens)
     : CONSOLIDATION_TAIL_TOKENS;
   if (seqs.length === 0) return { region: null, reason: 'empty-surface' };
+  if (snapshot?.rebuildFailed === true) {
+    return { region: null, reason: 'surface-rebuild-failed' };
+  }
+  // 宿主可经 platform 暴露 toolPairingBalancedBefore/After；快照构造时已把结果
+  // 记为 pairingCuts。宿主报错/索引重建失败时 pairingCutsOf 返回 null，禁止退回
+  // 自算——两套判定失步时自算的「平衡」正是事故根源。
+  const cuts = pairingCutsOf(snapshot);
+  if (cuts === null) return { region: null, reason: 'unbalanced-boundary' };
 
   let startIdx = 0;
   const afterSeq = Number(options.afterSeq);
@@ -335,7 +365,7 @@ export function planRegion(snapshot, options = {}) {
   let alignedStart = startIdx;
   let alignedStop = stopIdx;
   for (;;) {
-    const aligned = alignRegionToToolPairing(records, alignedStart, alignedStop);
+    const aligned = alignRegionToToolPairing(records, alignedStart, alignedStop, cuts);
     if (aligned === null) {
       return { region: null, reason: 'unbalanced-boundary', tailStartIdx };
     }
@@ -353,11 +383,13 @@ export function planRegion(snapshot, options = {}) {
   const lines = [];
   let tokens = 0;
   let missing = 0;
+  let incomplete = 0;
   let injected = 0;
   for (let index = startIdx; index <= stopIdx; index += 1) {
     const record = records[index] ?? null;
     const text = typeof record?.text === 'string' ? record.text : '';
     if (record === null || record?.missing === true) missing += 1;
+    else if (record?.incomplete === true) incomplete += 1;
     // L120-H1：插件注入（召回/提醒/命令提示/runtime-context）不是用户发言，
     // 不拼进选区正文；token 仍按节点累加，预算与压缩口径不变。
     if (isInjectedRecord(record)) {
@@ -378,6 +410,8 @@ export function planRegion(snapshot, options = {}) {
       count: stopIdx - startIdx + 1,
       text: lines.join('\n'),
       missing,
+      incomplete,
+      untrusted: missing + incomplete,
       injected,
     },
     reason: 'ok',
@@ -440,7 +474,9 @@ export function createSurfaceIndex({ platform, tailTokens = CONSOLIDATION_TAIL_T
     throw new TypeError('[surface] createSurfaceIndex requires a platform adapter');
   }
 
-  /** @type {Map<string, {id: string, records: Map<number, object>, rebuilt: boolean}>} */
+  /** @type {Map<string, {id: string, records: Map<number, object>, rebuilt: boolean,
+   *   rebuildPending: boolean, lastRebuildAt: number|null,
+   *   lastForceRebuildAt: number|null}>} */
   const sessions = new Map();
 
   /**
@@ -455,7 +491,9 @@ export function createSurfaceIndex({ platform, tailTokens = CONSOLIDATION_TAIL_T
   /**
    * 取（或建）会话索引状态，并按 LRU 触碰。
    * @param {object} session
-   * @returns {{id: string, records: Map<number, object>, rebuilt: boolean}|null}
+   * @returns {{id: string, records: Map<number, object>, rebuilt: boolean,
+   *   rebuildPending: boolean, lastRebuildAt: number|null,
+   *   lastForceRebuildAt: number|null}|null}
    */
   function stateFor(session) {
     const id = sessionIdOf(session);
@@ -466,7 +504,14 @@ export function createSurfaceIndex({ platform, tailTokens = CONSOLIDATION_TAIL_T
       sessions.set(id, existing);
       return existing;
     }
-    const created = { id, records: new Map(), rebuilt: false };
+    const created = {
+      id,
+      records: new Map(),
+      rebuilt: false,
+      rebuildPending: false,
+      lastRebuildAt: null,
+      lastForceRebuildAt: null,
+    };
     sessions.set(id, created);
     if (sessions.size > MAX_SESSIONS) {
       sessions.delete(sessions.keys().next().value);
@@ -559,15 +604,37 @@ export function createSurfaceIndex({ platform, tailTokens = CONSOLIDATION_TAIL_T
     if (state === null) return null;
     if (typeof platform.readSurface !== 'function') return null;
     if (state.rebuilt && options.force !== true) return null;
-    const surface = await platform.readSurface(state.id);
-    const events = Array.isArray(surface?.events) ? surface.events : [];
-    const seqs = surfaceSeqs(session);
+    let surface;
+    try {
+      surface = await platform.readSurface(state.id);
+    } catch {
+      state.rebuilt = false;
+      state.rebuildPending = true;
+      return null;
+    }
+    const events = Array.isArray(surface?.events) ? surface.events : null;
+    if (events === null) {
+      state.rebuilt = false;
+      state.rebuildPending = true;
+      return null;
+    }
     const filled = new Map();
-    for (let index = 0; index < events.length; index += 1) {
-      const event = events[index];
-      if (event === null || typeof event !== 'object') continue;
-      const seq = Number(seqs[index] ?? event.seq);
-      if (!Number.isFinite(seq)) continue;
+    for (const event of events) {
+      if (event === null || typeof event !== 'object') {
+        state.rebuilt = false;
+        state.rebuildPending = true;
+        return null;
+      }
+      // H1（v0.7.22）：只信 event.seq。readSurface().events 与 session.surface
+      // 在失步/外部压缩时可能不一一对应；按数组下标拿 surface seq 会给事件挂错
+      // seq，随后配平切口和巩固正文整体错位。任一条缺 seq 则本次 rebuild 判失败，
+      // 保留旧索引（下次再试），不猜、也不留下半张表。
+      const seq = event.seq;
+      if (typeof seq !== 'number' || !Number.isFinite(seq)) {
+        state.rebuilt = false;
+        state.rebuildPending = true;
+        return null;
+      }
       filled.set(seq, entryOf(session, event, seq));
     }
     // 实时事件比回填快照新：同一 seq 以实时记录为准。
@@ -576,6 +643,12 @@ export function createSurfaceIndex({ platform, tailTokens = CONSOLIDATION_TAIL_T
     }
     state.records = filled;
     state.rebuilt = true;
+    state.rebuildPending = false;
+    const rebuiltAt = Number(typeof platform.now === 'function' ? platform.now() : Date.now());
+    if (Number.isFinite(rebuiltAt)) {
+      state.lastRebuildAt = rebuiltAt;
+      if (options.force === true) state.lastForceRebuildAt = rebuiltAt;
+    }
     return surface;
   }
 
@@ -599,17 +672,65 @@ export function createSurfaceIndex({ platform, tailTokens = CONSOLIDATION_TAIL_T
       else if (missingEntryFields(stored).length > 0) incomplete += 1;
       nodes.push({ seq, tokens, heuristicTokens });
       records.push(stored === null
-        ? { seq, role: 'unknown', text: '', tokens, missing: true }
-        : { ...stored, tokens, missing: false });
+        ? { seq, role: 'unknown', text: '', tokens, missing: true, incomplete: false }
+        : {
+          ...stored,
+          tokens,
+          missing: false,
+          incomplete: missingEntryFields(stored).length > 0,
+        });
     }
     return { records, nodes, missing, incomplete };
+  }
+
+  /**
+   * 宿主若经 platform 暴露配平判定则用宿主结果，否则返回 null（调用方退回自算）。
+   * 宿主判定抛错视为整张 surface 不可信（不是「该切口不平衡」）。
+   * @param {object} session
+   * @param {number[]} seqs
+   * @param {object[]} records
+   * @returns {{cuts: boolean[]|null, source: 'host'|'local', valid: boolean, error?: string}}
+   */
+  function pairingFor(session, seqs, records) {
+    const enabled = platform?.capabilities?.toolPairing !== false;
+    const before = enabled && typeof platform?.toolPairingBalancedBefore === 'function'
+      ? platform.toolPairingBalancedBefore
+      : null;
+    const after = enabled && typeof platform?.toolPairingBalancedAfter === 'function'
+      ? platform.toolPairingBalancedAfter
+      : null;
+    if (before === null || after === null) {
+      return { cuts: toolPairingCuts(records), source: 'local', valid: true };
+    }
+    try {
+      const cuts = new Array(seqs.length + 1).fill(false);
+      if (seqs.length > 0) {
+        cuts[0] = Boolean(before(session, seqs[0]));
+        for (let index = 1; index < seqs.length; index += 1) {
+          cuts[index] = Boolean(before(session, seqs[index]));
+        }
+        cuts[seqs.length] = Boolean(after(session, seqs[seqs.length - 1]));
+      }
+      return { cuts, source: 'host', valid: true };
+    } catch (error) {
+      return {
+        cuts: null,
+        source: 'host',
+        valid: false,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
   }
 
   /**
    * 当前 surface 的对齐快照。
    * @param {object} session
    * @param {{measured?: object[]|null, allowRebuild?: boolean, forceRebuild?: boolean}} [options]
-   * @returns {Promise<{seqs: number[], nodes: object[], records: object[], missing: number}>}
+   * @returns {Promise<{seqs: number[], nodes: object[], records: object[], missing: number,
+   *   incomplete: number, pairingCuts: boolean[]|null, pairingValid: boolean,
+   *   pairingSource: 'host'|'local', rebuiltNow: boolean, rebuildAttempted: boolean,
+   *   rebuildFailed: boolean, lastRebuildAt: number|null,
+   *   lastForceRebuildAt: number|null}>}
    */
   async function snapshot(session, options = {}) {
     // seq 列表优先用 tokenMeter.measure().nodes（平台按 surface 顺序克隆），
@@ -623,7 +744,21 @@ export function createSurfaceIndex({ platform, tailTokens = CONSOLIDATION_TAIL_T
     const seqs = measuredSeqs.length > 0 ? measuredSeqs : surfaceSeqs(session);
     const state = stateFor(session);
     if (state === null || seqs.length === 0) {
-      return { seqs: [], nodes: [], records: [], missing: 0 };
+      return {
+        seqs: [],
+        nodes: [],
+        records: [],
+        missing: 0,
+        incomplete: 0,
+        pairingCuts: [true],
+        pairingSource: 'local',
+        pairingValid: true,
+        rebuiltNow: false,
+        rebuildAttempted: false,
+        rebuildFailed: false,
+        lastRebuildAt: state?.lastRebuildAt ?? null,
+        lastForceRebuildAt: state?.lastForceRebuildAt ?? null,
+      };
     }
     let measuredNodes = measuredList;
     if (measuredNodes === null && typeof platform.measure === 'function') {
@@ -646,25 +781,44 @@ export function createSurfaceIndex({ platform, tailTokens = CONSOLIDATION_TAIL_T
 
     let built = build(seqs, state, measured);
     const allowRebuild = options.allowRebuild !== false;
-    // 缺正文（missing）或缺配平字段（incomplete）都说明索引不可信：用
-    // readSurface 全量重读一次，每会话在内存里最多一次（forceRebuild 可再强制）。
+    // 缺正文（missing）或缺配平字段（incomplete）都说明索引不可信：先强制全量
+    // 重读一次（不再受「本会话已重建过」限制）；forceRebuild 即便不缺也强制。
     const needRebuild = built.missing > 0 || built.incomplete > 0;
-    const shouldRebuild = needRebuild && allowRebuild
-      && (options.forceRebuild === true || state.rebuilt !== true);
+    const shouldRebuild = allowRebuild
+      && (options.forceRebuild === true || needRebuild || state.rebuildPending === true);
+    let rebuiltNow = false;
+    let rebuildFailed = false;
     if (shouldRebuild) {
       try {
-        await rebuild(session, { force: true });
-        built = build(seqs, state, measured);
+        const result = await rebuild(session, { force: true });
+        if (result === null) {
+          rebuildFailed = true;
+        } else {
+          rebuiltNow = true;
+          built = build(seqs, state, measured);
+        }
       } catch {
-        // 回填失败就保留缺失标记，让调用方降级。
+        rebuildFailed = true;
       }
     }
+    const pairing = rebuildFailed
+      ? { cuts: null, source: 'local', valid: false }
+      : pairingFor(session, seqs, built.records);
     return {
       seqs,
       nodes: built.nodes,
       records: built.records,
       missing: built.missing,
       incomplete: built.incomplete,
+      pairingCuts: pairing.cuts,
+      pairingSource: pairing.source,
+      pairingValid: pairing.valid,
+      ...(typeof pairing.error === 'string' ? { pairingError: pairing.error } : {}),
+      rebuiltNow,
+      rebuildAttempted: shouldRebuild,
+      rebuildFailed,
+      lastRebuildAt: state.lastRebuildAt,
+      lastForceRebuildAt: state.lastForceRebuildAt,
     };
   }
 

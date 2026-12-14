@@ -35,6 +35,7 @@
 import { toBigrams } from './bigram.js';
 import { DEFAULT_VECTOR_DIM, hashEmbed, hybridSearch, searchVector } from './vector.js';
 import { DEFAULTS, normalizeRecall } from '../config.js';
+import { isGarbageEpisode, isRefusalGeneratedFact } from './quality.js';
 
 const DAY_MS = 86_400_000;
 const RECENT_WINDOW_MS = 7 * DAY_MS;
@@ -820,6 +821,10 @@ export async function retrieve({
     if (row.deleted_at !== null && row.deleted_at !== undefined) continue;
     if (row.status === 'tombstoned' || row.status === 'superseded') continue;
     if (row.privacy === 'secret') continue;
+    // M2（v0.7.22）：垃圾情景（time context/纯工具调用）与“拒绝生成”类
+    // 过程性 fact 不进入召回；历史存量也在读侧挡住，不等下一次清理。
+    if (candidate.type === 'episode' && isGarbageEpisode(row)) continue;
+    if (candidate.type === 'fact' && isRefusalGeneratedFact(row)) continue;
     // v0.7.7 阶段 5（T120-M2）：行级 scope 过滤。
     // - 主会话：facts 允许 main + 各活跃线程，episodes 只允许 main（线程情景不外泄）；
     // - 线程：facts 允许本线程 + main，但来自 main 的候选只放身份偏好类
